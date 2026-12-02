@@ -91,9 +91,7 @@ public class UserProfile extends Request {
 
     private void setAttribute(@NonNull final Map<String, Object> map, @NonNull final String key, @NonNull final Object value) {
         if (map.containsKey(key)) {
-            if (this.firstSetTime == 0) {
-                this.firstSetTime = System.nanoTime();
-            }
+            final long setTime = System.nanoTime();
 
             TeakCore.operationQueue.execute(() -> {
                 boolean safeNotEqual = true;
@@ -110,8 +108,14 @@ public class UserProfile extends Request {
                     // Update value
                     map.put(key, value);
 
-                    UserProfile.this.scheduledSend = TeakCore.operationQueue.schedule(UserProfile.this,
-                        (long) (UserProfile.this.batch.time * 1000.0f), TimeUnit.MILLISECONDS);
+                    if (UserProfile.this.firstSetTime == 0) {
+                        UserProfile.this.firstSetTime = setTime;
+                    }
+
+                    // A change made as the session ends goes now. Changes already waiting on this queue
+                    // run before that send and reschedule it, so they go out together.
+                    final long delayMs = UserProfile.this.session.isEnding() ? 0L : (long) (UserProfile.this.batch.time * 1000.0f);
+                    UserProfile.this.scheduledSend = TeakCore.operationQueue.schedule(UserProfile.this, delayMs, TimeUnit.MILLISECONDS);
                 }
             });
         }

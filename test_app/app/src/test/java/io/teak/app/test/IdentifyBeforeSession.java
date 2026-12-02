@@ -12,8 +12,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import io.teak.sdk.Request;
 import io.teak.sdk.Teak;
 import io.teak.sdk.TeakEvent;
 import io.teak.sdk.configuration.AppConfiguration;
@@ -97,8 +99,30 @@ public class IdentifyBeforeSession extends TeakUnitTest {
             true);
     }
 
+    // A first launch waits seconds on the install referrer before it sends users.json. Let that
+    // happen here, or it lands on a later test's mock server.
     @After
-    public void resetSessionStatics() throws Exception {
+    public void waitForIdentifyToBeSent() throws Exception {
+        final Object session = getStaticField(Session.class, "currentSession");
+        if (session != null) {
+            final Field executionQueue = Session.class.getDeclaredField("executionQueue");
+            executionQueue.setAccessible(true);
+            // Twice: identifyUser queues its work from a task already on this queue
+            for (int i = 0; i < 2; i++) {
+                ((ExecutorService) executionQueue.get(session)).submit(() -> {}).get(15, TimeUnit.SECONDS);
+            }
+            ((ExecutorService) getStaticField(Request.class, "requestExecutor")).submit(() -> {}).get(15, TimeUnit.SECONDS);
+        }
+        resetSessionStatics();
+    }
+
+    private static Object getStaticField(Class<?> cls, String name) throws Exception {
+        final Field f = cls.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(null);
+    }
+
+    private void resetSessionStatics() throws Exception {
         setStaticField("currentSession", null);
         setStaticField("pendingUserId", null);
         setStaticField("pendingEmail", null);
