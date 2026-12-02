@@ -102,7 +102,7 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
 
         Teak.setStringAttribute("tier", "gold");
         // The public setter returns before the write has moved on
-        Thread.sleep(200);
+        profileQueue().submit(() -> {}).get(5, TimeUnit.SECONDS);
         setState(session, Session.State.Expiring);
 
         assertEquals("gold", stringAttribute(awaitSends(1).get(0), "tier"));
@@ -190,7 +190,7 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         final CountDownLatch release = hold(executionQueue);
         setState(session, Session.State.UserIdentified);
         Teak.setStringAttribute("tier", "newer");
-        Thread.sleep(200);
+        profileQueue().submit(() -> {}).get(5, TimeUnit.SECONDS);
         setState(session, Session.State.Expiring);
 
         assertEquals("newer", stringAttribute(awaitSends(1).get(0), "tier"));
