@@ -36,7 +36,7 @@ public class Request implements Runnable {
     private final String hostname;
     private final String method;
     protected final Map<String, Object> payload;
-    private final Session session;
+    protected final Session session;
     private volatile String requestId;
     private final Callback callback;
     protected boolean sent;
