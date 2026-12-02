@@ -31,8 +31,6 @@ import io.teak.sdk.core.UserProfile;
 import io.teak.sdk.json.JSONObject;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
-import static com.github.tomakehurst.wiremock.client.WireMock.any;
-import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
 import static com.github.tomakehurst.wiremock.client.WireMock.containing;
 import static com.github.tomakehurst.wiremock.client.WireMock.findAll;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
@@ -77,8 +75,6 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         set(Session.class, "currentSession", null, null);
         heldRunnables().clear();
 
-        // Requests still queued from earlier test classes can arrive during these tests
-        stubFor(any(anyUrl()).atPriority(10).willReturn(aResponse().withStatus(200).withBody("{}")));
         stubFor(post(urlEqualTo("/me/profile")).willReturn(aResponse().withStatus(200).withBody("{}")));
     }
 
