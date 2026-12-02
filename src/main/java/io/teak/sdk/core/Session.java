@@ -831,18 +831,23 @@ public class Session {
         }
     }
 
+    // Taken under currentSessionLock, so don't call out while holding it
     private static final InstrumentableReentrantLock userIdReadyEventBusQueueLock = new InstrumentableReentrantLock();
     private static final ArrayList<Object> userIdReadyEventBusQueue = new ArrayList<>();
 
     private static void postQueuedUserIdReadyEvents() {
+        final ArrayList<Object> events;
         userIdReadyEventBusQueueLock.lock();
         try {
-            for (Object event : userIdReadyEventBusQueue) {
-                EventBus.getDefault().post(event);
-            }
+            events = new ArrayList<>(userIdReadyEventBusQueue);
             userIdReadyEventBusQueue.clear();
         } finally {
             userIdReadyEventBusQueueLock.unlock();
+        }
+
+        // Subscribers may call into a user-id gate
+        for (Object event : events) {
+            EventBus.getDefault().post(event);
         }
     }
 
