@@ -17,6 +17,7 @@ public class UserProfile extends Request {
     private final Map<String, Object> stringAttributes;
     private final Map<String, Object> numberAttributes;
     private final String context;
+    private final Session session;
 
     // Numbers each payload so the server can order overlapping sends. A resend of a payload keeps its number.
     private int profileSeq = 0;
@@ -53,6 +54,7 @@ public class UserProfile extends Request {
             }
         }
 
+        this.session = session;
         this.stringAttributes = string_attributes;
         this.numberAttributes = number_attributes;
         this.context = (String) userProfile.get("context");
@@ -110,8 +112,10 @@ public class UserProfile extends Request {
                     // Update value
                     map.put(key, value);
 
-                    UserProfile.this.scheduledSend = TeakCore.operationQueue.schedule(UserProfile.this,
-                        (long) (UserProfile.this.batch.time * 1000.0f), TimeUnit.MILLISECONDS);
+                    // A change made as the session ends goes now. Changes already waiting on this queue
+                    // run before that send and reschedule it, so they go out together.
+                    final long delayMs = UserProfile.this.session.isEnding() ? 0L : (long) (UserProfile.this.batch.time * 1000.0f);
+                    UserProfile.this.scheduledSend = TeakCore.operationQueue.schedule(UserProfile.this, delayMs, TimeUnit.MILLISECONDS);
                 }
             });
         }
