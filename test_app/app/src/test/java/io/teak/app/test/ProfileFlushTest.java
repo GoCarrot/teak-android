@@ -30,6 +30,9 @@ import io.teak.sdk.core.UserProfile;
 import io.teak.sdk.json.JSONObject;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.any;
+import static com.github.tomakehurst.wiremock.client.WireMock.anyUrl;
+import static com.github.tomakehurst.wiremock.client.WireMock.containing;
 import static com.github.tomakehurst.wiremock.client.WireMock.findAll;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
@@ -73,6 +76,8 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         set(Session.class, "currentSession", null, null);
         heldRunnables().clear();
 
+        // Requests still queued from earlier test classes can arrive during these tests
+        stubFor(any(anyUrl()).atPriority(10).willReturn(aResponse().withStatus(200).withBody("{}")));
         stubFor(post(urlEqualTo("/me/profile")).willReturn(aResponse().withStatus(200).withBody("{}")));
     }
 
@@ -146,7 +151,7 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         set(Session.class, "userId", session, "profile_flush_user");
         set(Session.class, "currentSession", null, session);
         setState(session, Session.State.Configured);
-        await("users.json request", () -> findAll(postRequestedFor(urlEqualTo(USERS_PATH))).size() == 1);
+        await("users.json request", () -> !findAll(postRequestedFor(urlEqualTo(USERS_PATH)).withRequestBody(containing("profile_flush_user"))).isEmpty());
 
         Teak.setStringAttribute("tier", "older");
         await("held write", () -> heldCount() == 1);
