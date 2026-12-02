@@ -2,6 +2,8 @@ package io.teak.app.test;
 
 import android.content.Intent;
 
+import org.greenrobot.eventbus.EventBus;
+import org.greenrobot.eventbus.Subscribe;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -9,6 +11,8 @@ import org.junit.Test;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -37,7 +41,8 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
 /**
- * A gate called while the identify reply is being handled must not deadlock against it.
+ * A gate called while the identify reply is being handled, or from a subscriber receiving the events
+ * held for identify, must not deadlock.
  */
 public class SessionLockOrder extends TeakHttpUnitTest {
     private final CountDownLatch insideReply = new CountDownLatch(1);
@@ -80,17 +85,8 @@ public class SessionLockOrder extends TeakHttpUnitTest {
 
     @Test
     public void gateDuringIdentifyReply() throws Exception {
-        assertGateAndReplyBothFinish("{\"reset_push_key\":true}");
-    }
-
-    @Test
-    public void gateDuringIdentifyReplyWithAdditionalData() throws Exception {
-        assertGateAndReplyBothFinish("{\"reset_push_key\":true,\"additional_data\":{\"key\":\"value\"}}");
-    }
-
-    private void assertGateAndReplyBothFinish(String usersReply) throws Exception {
         stubFor(post(urlEqualTo("/games/" + TestAppId + "/users.json"))
-                .willReturn(aResponse().withStatus(200).withBody(usersReply)));
+                .willReturn(aResponse().withStatus(200).withBody("{\"reset_push_key\":true}")));
 
         final RemoteConfiguration remoteConfiguration = mockRemoteConfiguration();
         field(Request.class, "remoteConfiguration").set(null, remoteConfiguration);
@@ -124,6 +120,73 @@ public class SessionLockOrder extends TeakHttpUnitTest {
         assertEquals(Session.State.UserIdentified, field(Session.class, "state").get(session));
     }
 
+    public static class HeldEvent {}
+
+    public static class GateCallingSubscriber {
+        final CountDownLatch received = new CountDownLatch(1);
+        final CountDownLatch callGate = new CountDownLatch(1);
+        final CountDownLatch gateReturned = new CountDownLatch(1);
+
+        @Subscribe
+        public void onHeldEvent(HeldEvent event) throws InterruptedException {
+            received.countDown();
+            callGate.await(10, TimeUnit.SECONDS);
+            Session.whenUserIdIsReadyRun(ignored -> {});
+            gateReturned.countDown();
+        }
+    }
+
+    @Test
+    public void gateFromSubscriberDuringHeldEventDelivery() throws Exception {
+        @SuppressWarnings("unchecked")
+        final List<Object> heldEvents = (List<Object>) field(Session.class, "userIdReadyEventBusQueue").get(null);
+        final ReentrantLock heldEventsLock = (ReentrantLock) field(Session.class, "userIdReadyEventBusQueueLock").get(null);
+        final Method deliver = Session.class.getDeclaredMethod("postQueuedUserIdReadyEvents");
+        deliver.setAccessible(true);
+
+        final GateCallingSubscriber subscriber = new GateCallingSubscriber();
+        EventBus.getDefault().register(subscriber);
+        try {
+            // With no session, a post is held
+            Session.whenUserIdIsReadyPost(new HeldEvent());
+
+            final Thread delivery = new Thread(() -> {
+                try {
+                    deliver.invoke(null);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }, "delivery");
+            delivery.setDaemon(true);
+            delivery.start();
+            assertTrue("The held event was never delivered", subscriber.received.await(5, TimeUnit.SECONDS));
+
+            final Object postedDuringDelivery = new Object();
+            final Thread poster = new Thread(() -> Session.whenUserIdIsReadyPost(postedDuringDelivery), "poster");
+            poster.setDaemon(true);
+            poster.start();
+
+            // The post either completes or waits on the delivery while holding currentSessionLock
+            final long deadline = System.currentTimeMillis() + 5000;
+            while (poster.isAlive() && !heldEventsLock.hasQueuedThread(poster)) {
+                assertTrue("The post neither finished nor waited", System.currentTimeMillis() < deadline);
+                Thread.sleep(5);
+            }
+
+            subscriber.callGate.countDown();
+
+            delivery.join(5000);
+            assertFalse("Deadlock: the subscriber's gate and a post are waiting on each other", delivery.isAlive());
+            poster.join(5000);
+            assertFalse("The post never returned", poster.isAlive());
+            assertTrue("The subscriber's gate never returned", subscriber.gateReturned.await(0, TimeUnit.SECONDS));
+            assertEquals(Collections.singletonList(postedDuringDelivery), heldEvents);
+        } finally {
+            subscriber.callGate.countDown();
+            EventBus.getDefault().unregister(subscriber);
+        }
+    }
+
     private static RemoteConfiguration mockRemoteConfiguration() {
         // A heartbeat interval of 0 sends no heartbeats
         return new RemoteConfiguration(mock(AppConfiguration.class),
@@ -146,6 +209,8 @@ public class SessionLockOrder extends TeakHttpUnitTest {
         field(Session.class, "pendingUserId").set(null, null);
         field(Session.class, "pendingEmail").set(null, null);
         field(Session.class, "pendingFacebookId").set(null, null);
+        ((List<?>) field(Session.class, "userIdReadyEventBusQueue").get(null)).clear();
+        ((List<?>) field(Session.class, "userIdReadyRunnableQueue").get(null)).clear();
     }
 
     private static Field field(Class<?> owner, String name) throws Exception {

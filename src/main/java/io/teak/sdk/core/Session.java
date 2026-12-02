@@ -254,17 +254,7 @@ public class Session {
                     }
 
                     // Run EventBus on the main thread
-                    new Handler(Looper.getMainLooper()).post(() -> {
-                        userIdReadyEventBusQueueLock.lock();
-                        try {
-                            for (Object event : userIdReadyEventBusQueue) {
-                                EventBus.getDefault().post(event);
-                            }
-                            userIdReadyEventBusQueue.clear();
-                        } finally {
-                            userIdReadyEventBusQueueLock.unlock();
-                        }
-                    });
+                    new Handler(Looper.getMainLooper()).post(Session::postQueuedUserIdReadyEvents);
 
                     // Process deep link and/or rewards and send out events
                     processAttributionAndDispatchEvents();
@@ -843,6 +833,18 @@ public class Session {
 
     private static final InstrumentableReentrantLock userIdReadyEventBusQueueLock = new InstrumentableReentrantLock();
     private static final ArrayList<Object> userIdReadyEventBusQueue = new ArrayList<>();
+
+    private static void postQueuedUserIdReadyEvents() {
+        userIdReadyEventBusQueueLock.lock();
+        try {
+            for (Object event : userIdReadyEventBusQueue) {
+                EventBus.getDefault().post(event);
+            }
+            userIdReadyEventBusQueue.clear();
+        } finally {
+            userIdReadyEventBusQueueLock.unlock();
+        }
+    }
 
     public static void whenUserIdIsReadyPost(@NonNull Object event) {
         currentSessionLock.lock();
