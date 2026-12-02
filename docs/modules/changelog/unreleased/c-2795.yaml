@@ -1,0 +1,2 @@
+bug:
+  - "Fixed a rare deadlock when an SDK call, such as setting a player property or tracking an event, overlapped with user identification completing."

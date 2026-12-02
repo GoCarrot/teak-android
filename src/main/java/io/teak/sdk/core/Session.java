@@ -96,6 +96,7 @@ public class Session {
 
     private State state = State.Allocated;
     private State previousState = null;
+    // Lock order: currentSessionLock, then stateLock
     private final InstrumentableReentrantLock stateLock = new InstrumentableReentrantLock();
     private final ExecutorService executionQueue = Executors.newSingleThreadExecutor();
     // endregion
@@ -497,6 +498,8 @@ public class Session {
 
                 Request.submit("/games/" + teakConfiguration.appConfiguration.appId + "/users.json", payload, Session.this,
                     (responseCode, responseBody) -> {
+                        // The user events posted below take currentSessionLock, so it's taken first
+                        Session.currentSessionLock.lock();
                         Session.this.stateLock.lock();
                         try {
                             JSONObject response = Helpers.fromResponseBody(responseBody, "users.json");
@@ -577,6 +580,7 @@ public class Session {
                             Teak.log.exception(e);
                         } finally {
                             Session.this.stateLock.unlock();
+                            Session.currentSessionLock.unlock();
                         }
                     });
             } finally {
