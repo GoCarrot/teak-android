@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.function.BooleanSupplier;
 
 import io.teak.sdk.Request;
@@ -212,6 +213,22 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
 
         final long age = new JSONObject(awaitSends(2).get(1).getBodyAsString()).getLong("ms_since_first_event");
         assertTrue("ms_since_first_event was " + age, age >= 0 && age < 10000);
+    }
+
+    // identifyUser can hold the state lock for seconds, and the flush waits behind this queue
+    @Test
+    public void applyingAPropertyDoesNotWaitForTheStateLock() throws Exception {
+        final Session session = identifiedSession();
+        final UserProfile profile = (UserProfile) get(Session.class, "userProfile", session);
+        final Lock stateLock = (Lock) get(Session.class, "stateLock", session);
+
+        stateLock.lock();
+        try {
+            profile.setStringAttribute("tier", "gold");
+            operationQueue().submit(() -> {}).get(2, TimeUnit.SECONDS);
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     ///// Session

@@ -95,7 +95,7 @@ public class Session {
         }
     }
 
-    private State state = State.Allocated;
+    private volatile State state = State.Allocated;
     private State previousState = null;
     private final InstrumentableReentrantLock stateLock = new InstrumentableReentrantLock();
     private final ExecutorService executionQueue = Executors.newSingleThreadExecutor();
@@ -177,14 +177,12 @@ public class Session {
         setState(State.Created);
     }
 
-    // Expiring or Expired, when the app may not be around long enough for a batch timer
+    // Expiring or Expired, when the app may not be around long enough for a batch timer. Read without
+    // stateLock, which identifyUser can hold for seconds. A write applied before a transition is visible
+    // here is still ahead of that transition's flush on TeakCore.operationQueue.
     boolean isEnding() {
-        this.stateLock.lock();
-        try {
-            return this.state == State.Expiring || this.state == State.Expired;
-        } finally {
-            this.stateLock.unlock();
-        }
+        final State current = this.state;
+        return current == State.Expiring || current == State.Expired;
     }
 
     private boolean hasExpired() {
