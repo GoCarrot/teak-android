@@ -356,7 +356,7 @@ public class TeakInstance implements Unobfuscable {
     ///// Player profile
 
     void setNumericAttribute(final String attributeName, final double attributeValue) {
-        Session.whenUserIdIsReadyRun(session -> {
+        Session.whenUserIdIsOrWasReadyWrite(session -> {
             if (session.userProfile != null) {
                 session.userProfile.setNumericAttribute(attributeName, attributeValue);
             }
@@ -364,7 +364,7 @@ public class TeakInstance implements Unobfuscable {
     }
 
     void setStringAttribute(final String attributeName, final String attributeValue) {
-        Session.whenUserIdIsReadyRun(session -> {
+        Session.whenUserIdIsOrWasReadyWrite(session -> {
             if (session.userProfile != null) {
                 session.userProfile.setStringAttribute(attributeName, attributeValue);
             }
