@@ -591,6 +591,8 @@ public class Session {
                             // Prevent warning for 'do_not_track_event'
                             if (Session.this.state == State.Expiring) {
                                 Session.this.previousState = State.UserIdentified;
+                                // No transition releases these until the game is back in the foreground
+                                runHeldInline(Session.this);
                             } else if (Session.this.state != State.UserIdentified) {
                                 Session.this.setState(State.UserIdentified);
                             }
@@ -942,8 +944,6 @@ public class Session {
                     if (!ready) {
                         holdUntilUserIdIsReady(runnable);
                     } else if (runnable.inline) {
-                        // An identify reply that lands while Expiring leaves earlier writes held
-                        runHeldInline(currentSession);
                         runnable.runOn(currentSession);
                     } else {
                         currentSession.executionQueue.execute(runnable);

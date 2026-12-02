@@ -143,9 +143,9 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         assertEquals("platinum", stringAttribute(awaitSends(2).get(1), "tier"));
     }
 
-    // The users.json reply that lands while Expiring leaves writes made during identify held
+    // No transition to UserIdentified happens when the users.json reply lands while Expiring
     @Test
-    public void heldPropertyDoesNotOvertakeANewerOneAfterIdentifyWhileExpiring() throws Exception {
+    public void propertyHeldForIdentifyIsSentWhenTheReplyLandsWhileExpiring() throws Exception {
         stubFor(post(urlEqualTo(USERS_PATH)).willReturn(aResponse().withStatus(200).withFixedDelay(1000).withBody("{\"user_profile\":" + PROFILE_JSON + "}")));
         final Session session = newSession();
         set(Session.class, "userId", session, "profile_flush_user");
@@ -158,8 +158,10 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         setState(session, Session.State.Expiring);
         await("identify reply", () -> read(Session.class, "userProfile", session) != null && read(Session.class, "previousState", session) == Session.State.UserIdentified);
 
+        assertEquals("older", stringAttribute(awaitSends(1).get(0), "tier"));
+
         Teak.setStringAttribute("tier", "newer");
-        await("send", () -> !sends().isEmpty());
+        awaitSends(2);
         settle();
 
         // Back to the foreground and away again
