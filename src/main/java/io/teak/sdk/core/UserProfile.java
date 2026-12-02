@@ -93,9 +93,7 @@ public class UserProfile extends Request {
 
     private void setAttribute(@NonNull final Map<String, Object> map, @NonNull final String key, @NonNull final Object value) {
         if (map.containsKey(key)) {
-            if (this.firstSetTime == 0) {
-                this.firstSetTime = System.nanoTime();
-            }
+            final long setTime = System.nanoTime();
 
             TeakCore.operationQueue.execute(() -> {
                 boolean safeNotEqual = true;
@@ -111,6 +109,10 @@ public class UserProfile extends Request {
 
                     // Update value
                     map.put(key, value);
+
+                    if (UserProfile.this.firstSetTime == 0) {
+                        UserProfile.this.firstSetTime = setTime;
+                    }
 
                     // A change made as the session ends goes now. Changes already waiting on this queue
                     // run before that send and reschedule it, so they go out together.
