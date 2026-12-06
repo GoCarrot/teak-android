@@ -141,6 +141,21 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         assertEquals(0, heldCount());
     }
 
+    @Test
+    public void propertySetOnASessionThatNeverIdentifiedStaysHeldWhenItExpires() throws Exception {
+        final Session session = newSession();
+        set(Session.class, "userId", session, "profile_flush_user");
+        set(Session.class, "currentSession", null, session);
+        setState(session, Session.State.Expiring);
+        setState(session, Session.State.Expired);
+
+        Teak.setStringAttribute("tier", "gold");
+        settle();
+
+        assertEquals(1, heldCount());
+        assertEquals(0, sends().size());
+    }
+
     // The queue can be busy long enough for the session to be replaced before the write runs
     @Test
     public void propertyGoesToTheSessionItWasSetOnWhenTheSessionIsReplacedBeforeItRuns() throws Exception {
