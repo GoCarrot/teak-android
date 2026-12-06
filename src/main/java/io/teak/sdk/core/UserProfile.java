@@ -161,8 +161,8 @@ public class UserProfile extends Request {
                     this.firstSetTime = System.nanoTime();
                 }
 
-                // A change made as the session ends goes now
-                final long delayMs = this.session.isEnding() ? 0L : (long) (this.batch.time * 1000.0f);
+                // A change made in the background goes now
+                final long delayMs = this.session.isExpiring() ? 0L : (long) (this.batch.time * 1000.0f);
                 this.scheduledSend = TeakCore.operationQueue.schedule(this, delayMs, TimeUnit.MILLISECONDS);
             }
         }

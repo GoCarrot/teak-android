@@ -173,11 +173,11 @@ public class Session {
         setState(State.Created);
     }
 
-    // Expiring or Expired, when the app may not be around long enough for a batch timer
-    boolean isEnding() {
+    // In the background, where the app may not be around long enough for a batch timer
+    boolean isExpiring() {
         this.stateLock.lock();
         try {
-            return this.state == State.Expiring || this.state == State.Expired;
+            return this.state == State.Expiring;
         } finally {
             this.stateLock.unlock();
         }
