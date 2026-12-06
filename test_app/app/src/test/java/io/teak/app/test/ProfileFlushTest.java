@@ -144,6 +144,21 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         assertEquals(0, sends().size());
     }
 
+    // A remote config update while in the background sends the session back to Configured, to identify again
+    @Test
+    public void propertySetBackInTheForegroundBeforeIdentifyingAgainWaitsForTheBatchTimer() throws Exception {
+        final Session session = identifiedSession();
+        setState(session, Session.State.Expiring);
+        // Keeps the Configured transition from starting an identify
+        set(Session.class, "userId", session, null);
+        setState(session, Session.State.Configured);
+
+        Teak.setStringAttribute("tier", "gold");
+        settle();
+
+        assertEquals(0, sends().size());
+    }
+
     @Test
     public void propertySetAfterTheSessionExpiredWaitsForTheNextPlayer() throws Exception {
         final Session session = identifiedSession();

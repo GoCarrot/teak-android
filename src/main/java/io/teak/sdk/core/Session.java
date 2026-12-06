@@ -173,8 +173,8 @@ public class Session {
         setState(State.Created);
     }
 
-    // From Expiring until the user is identified again, when the app may not be around long enough
-    // for a batch timer. Set before the flush is queued, so a write queued behind the flush sees it.
+    // In the background, when the app may not be around long enough for a batch timer. Set before
+    // the flush is queued, so a write queued behind the flush sees it.
     private volatile boolean expiring = false;
 
     boolean isExpiring() {
@@ -218,6 +218,8 @@ public class Session {
                 return false;
             }
 
+            this.expiring = newState == State.Expiring || newState == State.Expired;
+
             ArrayList<Object[]> invalidValuesForTransition = new ArrayList<>();
 
             // Check the data that should be valid before transitioning to the next state. Perform any
@@ -250,8 +252,6 @@ public class Session {
                     } else {
                         startHeartbeat();
                     }
-
-                    this.expiring = false;
 
                     userIdReadyRunnableQueueLock.lock();
                     try {
@@ -290,8 +290,6 @@ public class Session {
                         this.heartbeatService.shutdown();
                         this.heartbeatService = null;
                     }
-
-                    this.expiring = true;
 
                     // Send UserProfile to server
                     if (this.userProfile != null) {
