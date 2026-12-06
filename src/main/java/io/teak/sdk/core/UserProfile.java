@@ -8,7 +8,9 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import androidx.annotation.NonNull;
+import io.teak.sdk.Helpers;
 import io.teak.sdk.Request;
+import io.teak.sdk.Teak;
 import io.teak.sdk.TeakEvent;
 import io.teak.sdk.configuration.RemoteConfiguration;
 import io.teak.sdk.event.RemoteConfigurationEvent;
@@ -118,6 +120,8 @@ public class UserProfile extends Request {
                 for (Write write : held) {
                     write.applyTo(profile);
                 }
+            } else if (!held.isEmpty()) {
+                Teak.log.w("user_profile.held_writes_dropped", "No player profile to apply property writes to", Helpers.mm.h("count", held.size()));
             }
             held.clear();
         });
