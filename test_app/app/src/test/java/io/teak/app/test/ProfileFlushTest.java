@@ -133,6 +133,18 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
     }
 
     @Test
+    public void propertySetBackInTheForegroundWaitsForTheBatchTimer() throws Exception {
+        final Session session = identifiedSession();
+        setState(session, Session.State.Expiring);
+        setState(session, Session.State.UserIdentified);
+
+        Teak.setStringAttribute("tier", "gold");
+        settle();
+
+        assertEquals(0, sends().size());
+    }
+
+    @Test
     public void propertySetAfterTheSessionExpiredWaitsForTheNextPlayer() throws Exception {
         final Session session = identifiedSession();
         setState(session, Session.State.Expiring);
