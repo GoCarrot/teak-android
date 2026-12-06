@@ -17,7 +17,6 @@ import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
@@ -256,19 +255,13 @@ public class Session {
 
                     userIdReadyRunnableQueueLock.lock();
                     try {
-                        final Iterator<WhenUserIdIsReadyRun> held = userIdReadyRunnableQueue.iterator();
-                        while (held.hasNext()) {
-                            final WhenUserIdIsReadyRun runnable = held.next();
-                            // Writes stay held until operationQueue releases them, in order with any newer one
-                            if (!runnable.inline) {
-                                held.remove();
-                                this.executionQueue.execute(runnable);
-                            }
+                        for (WhenUserIdIsReadyRun runnable : userIdReadyRunnableQueue) {
+                            this.executionQueue.execute(runnable);
                         }
+                        userIdReadyRunnableQueue.clear();
                     } finally {
                         userIdReadyRunnableQueueLock.unlock();
                     }
-                    releaseHeldWritesOnOperationQueue(this);
 
                     // Run EventBus on the main thread
                     new Handler(Looper.getMainLooper()).post(Session::postQueuedUserIdReadyEvents);
@@ -317,6 +310,9 @@ public class Session {
 
                 case Expired: {
                     TeakEvent.removeEventListener(this.teakEventListener);
+
+                    // Property writes made after this wait for the next player's profile
+                    UserProfile.deactivate(this.userProfile);
                 } break;
             }
 
@@ -549,6 +545,11 @@ public class Session {
                                 }
                             }
 
+                            // A late reply for a session that's been replaced mustn't take the next player's writes
+                            if (Session.this.state != State.Expired) {
+                                UserProfile.activate(Session.this.userProfile);
+                            }
+
                             // Grab additional data
                             Session.this.additionalData = response.optJSONObject("additional_data");
                             if (Session.this.additionalData != null) {
@@ -579,8 +580,6 @@ public class Session {
                             // Prevent warning for 'do_not_track_event'
                             if (Session.this.state == State.Expiring) {
                                 Session.this.previousState = State.UserIdentified;
-                                // No transition releases these until the game is back in the foreground
-                                releaseHeldWritesOnOperationQueue(Session.this);
                             } else if (Session.this.state != State.UserIdentified) {
                                 Session.this.setState(State.UserIdentified);
                             }
@@ -834,12 +833,9 @@ public class Session {
 
     private static class WhenUserIdIsReadyRun implements Runnable {
         private final SessionRunnable runnable;
-        // A property write: runs on TeakCore.operationQueue under the session locks, instead of on executionQueue
-        private final boolean inline;
 
-        WhenUserIdIsReadyRun(SessionRunnable runnable, boolean inline) {
+        WhenUserIdIsReadyRun(SessionRunnable runnable) {
             this.runnable = runnable;
-            this.inline = inline;
         }
 
         @Override
@@ -849,15 +845,6 @@ public class Session {
                 this.runnable.run(currentSession);
             } finally {
                 currentSessionLock.unlock();
-            }
-        }
-
-        // A throw here mustn't cut short the caller's state transition or the writes behind this one
-        void runOn(Session session) {
-            try {
-                this.runnable.run(session);
-            } catch (Exception e) {
-                Teak.log.exception(e);
             }
         }
     }
@@ -922,54 +909,31 @@ public class Session {
     private static final ArrayList<WhenUserIdIsReadyRun> userIdReadyRunnableQueue = new ArrayList<>();
 
     public static void whenUserIdIsReadyRun(@NonNull SessionRunnable runnable) {
-        whenUserIdIsReadyRun(new WhenUserIdIsReadyRun(runnable, false), false);
-    }
-
-    public static void whenUserIdIsOrWasReadyRun(@NonNull SessionRunnable runnable) {
-        whenUserIdIsReadyRun(new WhenUserIdIsReadyRun(runnable, false), true);
-    }
-
-    // For player property writes. Like whenUserIdIsOrWasReadyRun, but the runnable runs on
-    // TeakCore.operationQueue, under the session locks, in the order the writes were made. The caller's
-    // thread never waits on those locks. The write is for the session that's current now, even if this
-    // queue is busy long enough for another session to replace it.
-    public static void whenUserIdIsOrWasReadyWrite(@NonNull SessionRunnable runnable) {
-        final Session session = currentSession;
-        TeakCore.operationQueue.execute(() -> {
-            try {
-                whenUserIdIsReadyRun(new WhenUserIdIsReadyRun(runnable, true), true, session);
-            } catch (Exception e) {
-                Teak.log.exception(e);
-            }
-        });
-    }
-
-    // With orWas, a session that's Expiring after being identified counts as identified. A write
-    // already has its session, if there was one when it was made.
-    private static void whenUserIdIsReadyRun(@NonNull WhenUserIdIsReadyRun runnable, boolean orWas) {
-        whenUserIdIsReadyRun(runnable, orWas, null);
-    }
-
-    private static void whenUserIdIsReadyRun(@NonNull WhenUserIdIsReadyRun runnable, boolean orWas, @Nullable Session writeSession) {
         currentSessionLock.lock();
         try {
-            final Session session = writeSession != null ? writeSession : currentSession;
-            if (session == null) {
-                holdUntilUserIdIsReady(runnable);
-            } else {
-                session.stateLock.lock();
+            if (currentSession == null) {
+                userIdReadyRunnableQueueLock.lock();
                 try {
-                    if (!(runnable.inline ? session.userIdIsReadyForWrite() : session.userIdIsReady(orWas))) {
-                        holdUntilUserIdIsReady(runnable);
-                    } else if (runnable.inline) {
-                        // Held writes are older than this one
-                        runHeldInline(session);
-                        runnable.runOn(session);
+                    userIdReadyRunnableQueue.add(new WhenUserIdIsReadyRun(runnable));
+                } finally {
+                    userIdReadyRunnableQueueLock.unlock();
+                }
+            } else {
+                final Session _lockedSession = currentSession;
+                _lockedSession.stateLock.lock();
+                try {
+                    if (currentSession.state == State.UserIdentified) {
+                        currentSession.executionQueue.execute(new WhenUserIdIsReadyRun(runnable));
                     } else {
-                        session.executionQueue.execute(runnable);
+                        userIdReadyRunnableQueueLock.lock();
+                        try {
+                            userIdReadyRunnableQueue.add(new WhenUserIdIsReadyRun(runnable));
+                        } finally {
+                            userIdReadyRunnableQueueLock.unlock();
+                        }
                     }
                 } finally {
-                    session.stateLock.unlock();
+                    _lockedSession.stateLock.unlock();
                 }
             }
         } finally {
@@ -977,63 +941,37 @@ public class Session {
         }
     }
 
-    private static void holdUntilUserIdIsReady(@NonNull WhenUserIdIsReadyRun runnable) {
-        userIdReadyRunnableQueueLock.lock();
+    public static void whenUserIdIsOrWasReadyRun(@NonNull SessionRunnable runnable) {
+        currentSessionLock.lock();
         try {
-            userIdReadyRunnableQueue.add(runnable);
-        } finally {
-            userIdReadyRunnableQueueLock.unlock();
-        }
-    }
-
-    // Held writes only ever run on operationQueue, so a newer write waiting there can't get ahead of them
-    private static void releaseHeldWritesOnOperationQueue(@NonNull Session session) {
-        TeakCore.operationQueue.execute(() -> {
-            try {
-                currentSessionLock.lock();
+            if (currentSession == null) {
+                userIdReadyRunnableQueueLock.lock();
                 try {
-                    session.stateLock.lock();
-                    try {
-                        if (session.userIdIsReadyForWrite()) {
-                            runHeldInline(session);
+                    userIdReadyRunnableQueue.add(new WhenUserIdIsReadyRun(runnable));
+                } finally {
+                    userIdReadyRunnableQueueLock.unlock();
+                }
+            } else {
+                final Session _lockedSession = currentSession;
+                _lockedSession.stateLock.lock();
+                try {
+                    if (currentSession.state == State.UserIdentified ||
+                        (currentSession.state == State.Expiring && currentSession.previousState == State.UserIdentified)) {
+                        currentSession.executionQueue.execute(new WhenUserIdIsReadyRun(runnable));
+                    } else {
+                        userIdReadyRunnableQueueLock.lock();
+                        try {
+                            userIdReadyRunnableQueue.add(new WhenUserIdIsReadyRun(runnable));
+                        } finally {
+                            userIdReadyRunnableQueueLock.unlock();
                         }
-                    } finally {
-                        session.stateLock.unlock();
                     }
                 } finally {
-                    currentSessionLock.unlock();
-                }
-            } catch (Exception e) {
-                Teak.log.exception(e);
-            }
-        });
-    }
-
-    // With orWas, a session that's Expiring after being identified counts as identified. Needs stateLock.
-    private boolean userIdIsReady(boolean orWas) {
-        return this.state == State.UserIdentified ||
-            (orWas && this.state == State.Expiring && this.previousState == State.UserIdentified);
-    }
-
-    // A write goes to the session it was made for, which can be Expired by the time it runs. Applied
-    // to that session's profile it's sent right away. Needs stateLock.
-    private boolean userIdIsReadyForWrite() {
-        return userIdIsReady(true) || (this.state == State.Expired && this.userProfile != null);
-    }
-
-    private static void runHeldInline(@NonNull Session session) {
-        userIdReadyRunnableQueueLock.lock();
-        try {
-            final Iterator<WhenUserIdIsReadyRun> held = userIdReadyRunnableQueue.iterator();
-            while (held.hasNext()) {
-                final WhenUserIdIsReadyRun runnable = held.next();
-                if (runnable.inline) {
-                    held.remove();
-                    runnable.runOn(session);
+                    _lockedSession.stateLock.unlock();
                 }
             }
         } finally {
-            userIdReadyRunnableQueueLock.unlock();
+            currentSessionLock.unlock();
         }
     }
 
@@ -1181,7 +1119,7 @@ public class Session {
     // endregion
 
     // region Current Session
-    private static volatile Session currentSession;
+    private static Session currentSession;
     private static final InstrumentableReentrantLock currentSessionLock = new InstrumentableReentrantLock();
 
     private static void getCurrentSession() {

@@ -1,6 +1,7 @@
 package io.teak.sdk.core;
 
 import java.security.InvalidParameterException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
@@ -79,6 +80,56 @@ public class UserProfile extends Request {
 
             this.firstSetTime = 0;
         }
+    }
+
+    // Property writes go to the profile of the player identified now. Made while there isn't one, they're
+    // held, in order, until the next one is. Only touched on TeakCore.operationQueue, the queue the
+    // profile is changed and sent on, so a write made before the session ends is in its flush.
+    private static UserProfile current;
+    private static final ArrayList<Write> held = new ArrayList<>();
+
+    private interface Write {
+        void applyTo(@NonNull UserProfile profile);
+    }
+
+    public static void setCurrentNumericAttribute(@NonNull String key, double value) {
+        write(profile -> profile.setNumericAttribute(key, value));
+    }
+
+    public static void setCurrentStringAttribute(@NonNull String key, String value) {
+        write(profile -> profile.setStringAttribute(key, value));
+    }
+
+    private static void write(@NonNull Write write) {
+        TeakCore.operationQueue.execute(() -> {
+            if (current != null) {
+                write.applyTo(current);
+            } else {
+                held.add(write);
+            }
+        });
+    }
+
+    // A null profile drops the held writes, since there's nothing to apply them to
+    static void activate(final UserProfile profile) {
+        TeakCore.operationQueue.execute(() -> {
+            current = profile;
+            if (profile != null) {
+                for (Write write : held) {
+                    write.applyTo(profile);
+                }
+            }
+            held.clear();
+        });
+    }
+
+    // Writes queued before this still go to the profile
+    static void deactivate(final UserProfile profile) {
+        TeakCore.operationQueue.execute(() -> {
+            if (current == profile) {
+                current = null;
+            }
+        });
     }
 
     // The setters change the profile in place, so they run on TeakCore.operationQueue, where the send runs
