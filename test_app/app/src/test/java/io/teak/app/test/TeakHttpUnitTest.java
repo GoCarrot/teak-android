@@ -12,8 +12,11 @@ import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
 
+import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import io.teak.sdk.Request;
 import io.teak.sdk.Teak;
@@ -21,6 +24,7 @@ import io.teak.sdk.TeakEvent;
 import io.teak.sdk.configuration.AppConfiguration;
 import io.teak.sdk.configuration.RemoteConfiguration;
 import io.teak.sdk.core.Session;
+import io.teak.sdk.core.TeakCore;
 import io.teak.sdk.event.RemoteConfigurationEvent;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
@@ -61,5 +65,12 @@ public class TeakHttpUnitTest extends TeakUnitTest {
     @Before
     public void resetWireMock() {
         WireMock.reset();
+    }
+
+    // UserProfile's setters change the profile in place, so they run on the queue its sends run on
+    protected static void onOperationQueue(Runnable runnable) throws Exception {
+        final Field field = TeakCore.class.getDeclaredField("operationQueue");
+        field.setAccessible(true);
+        ((ExecutorService) field.get(null)).submit(runnable).get(5, TimeUnit.SECONDS);
     }
 }

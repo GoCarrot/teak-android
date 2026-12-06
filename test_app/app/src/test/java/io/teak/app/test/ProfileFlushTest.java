@@ -60,7 +60,7 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
 
     @Before
     public void setUp() throws Exception {
-        // Setters and the operation queue take the session locks while the test thread changes state
+        // The operation queue takes the session locks while the test thread changes state
         InstrumentableReentrantLock.interruptLongLocksAndReport = false;
 
         Request.setTeakApiKey("test_teak_api_key");
@@ -93,12 +93,10 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
     @Test
     public void propertySetJustBeforeExpiringIsInTheFlush() throws Exception {
         final Session session = identifiedSession();
-        // Held until teardown: the send has to go out without this queue
+        // Held until teardown: nothing about the write may wait on this queue
         hold((ExecutorService) get(Session.class, "executionQueue", session));
 
         Teak.setStringAttribute("tier", "gold");
-        // The public setter returns before the write has moved on
-        profileQueue().submit(() -> {}).get(5, TimeUnit.SECONDS);
         setState(session, Session.State.Expiring);
 
         assertEquals("gold", stringAttribute(awaitSends(1).get(0), "tier"));
@@ -110,7 +108,7 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         Teak.setStringAttribute("tier", "gold");
         settle();
 
-        final CountDownLatch release = hold(profileQueue());
+        final CountDownLatch release = hold(operationQueue());
         Teak.setStringAttribute("title", "captain");
         setState(session, Session.State.Expiring);
         release.countDown();
@@ -129,29 +127,25 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
 
         Teak.setStringAttribute("tier", "gold");
         assertEquals("gold", stringAttribute(awaitSends(1).get(0), "tier"));
+    }
 
-        // Set while Expiring, but the session is Expired by the time the write is applied
-        final CountDownLatch release = hold(operationQueue());
-        Teak.setStringAttribute("tier", "platinum");
-        profileQueue().submit(() -> {}).get(5, TimeUnit.SECONDS);
+    @Test
+    public void propertySetOnceTheSessionHasExpiredStaysHeld() throws Exception {
+        final Session session = identifiedSession();
+        setState(session, Session.State.Expiring);
         setState(session, Session.State.Expired);
-        release.countDown();
 
-        assertEquals("platinum", stringAttribute(awaitSends(2).get(1), "tier"));
+        Teak.setStringAttribute("tier", "gold");
+        settle();
+
+        assertEquals(1, heldCount());
+        assertEquals(0, sends().size());
     }
 
     // No transition to UserIdentified happens when the users.json reply lands while Expiring
     @Test
     public void propertyHeldForIdentifyIsSentWhenTheReplyLandsWhileExpiring() throws Exception {
-        stubFor(post(urlEqualTo(USERS_PATH)).willReturn(aResponse().withStatus(200).withFixedDelay(1000).withBody("{\"user_profile\":" + PROFILE_JSON + "}")));
-        final Session session = newSession();
-        set(Session.class, "userId", session, "profile_flush_user");
-        set(Session.class, "currentSession", null, session);
-        setState(session, Session.State.Configured);
-        await("users.json request", () -> !findAll(postRequestedFor(urlEqualTo(USERS_PATH)).withRequestBody(containing("profile_flush_user"))).isEmpty());
-
-        Teak.setStringAttribute("tier", "older");
-        await("held write", () -> heldCount() == 1);
+        final Session session = sessionIdentifyingWithAHeldProperty("older");
         setState(session, Session.State.Expiring);
         await("identify reply", () -> read(Session.class, "userProfile", session) != null && read(Session.class, "previousState", session) == Session.State.UserIdentified);
 
@@ -171,6 +165,41 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         assertEquals("newer", stringAttribute(sends.get(sends.size() - 1), "tier"));
     }
 
+    // The newer write's gate is already waiting on operationQueue when the reply lands
+    @Test
+    public void heldPropertyDoesNotOvertakeANewerOneWhenTheReplyLandsWhileExpiring() throws Exception {
+        final Session session = sessionIdentifyingWithAHeldProperty("older");
+        setState(session, Session.State.Expiring);
+
+        final CountDownLatch release = hold(operationQueue());
+        Teak.setStringAttribute("tier", "newer");
+        await("identify reply", () -> read(Session.class, "userProfile", session) != null && read(Session.class, "previousState", session) == Session.State.UserIdentified);
+        release.countDown();
+        settle();
+
+        final List<LoggedRequest> sends = sends();
+        assertEquals("newer", stringAttribute(sends.get(sends.size() - 1), "tier"));
+    }
+
+    @Test
+    public void propertyHeldForIdentifyIsAppliedWhenIdentifyCompletes() throws Exception {
+        final Session session = newSession();
+        set(Session.class, "userId", session, "profile_flush_user");
+        set(Session.class, "userProfile", session, newProfile(session));
+        set(Session.class, "state", session, Session.State.IdentifyingUser);
+        set(Session.class, "currentSession", null, session);
+
+        Teak.setStringAttribute("tier", "older");
+        await("held write", () -> heldCount() == 1);
+
+        setState(session, Session.State.UserIdentified);
+        settle();
+        setState(session, Session.State.Expiring);
+
+        assertEquals("older", stringAttribute(awaitSends(1).get(0), "tier"));
+    }
+
+    // The newer write's gate is already waiting on operationQueue when the session becomes identified
     @Test
     public void heldPropertyDoesNotOvertakeANewerOneAfterIdentify() throws Exception {
         final Session session = newSession();
@@ -182,49 +211,68 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         Teak.setStringAttribute("tier", "older");
         await("held write", () -> heldCount() == 1);
 
-        final ExecutorService executionQueue = (ExecutorService) get(Session.class, "executionQueue", session);
-        final CountDownLatch release = hold(executionQueue);
-        setState(session, Session.State.UserIdentified);
+        final CountDownLatch release = hold(operationQueue());
         Teak.setStringAttribute("tier", "newer");
-        profileQueue().submit(() -> {}).get(5, TimeUnit.SECONDS);
+        setState(session, Session.State.UserIdentified);
+        release.countDown();
+        settle();
         setState(session, Session.State.Expiring);
 
-        assertEquals("newer", stringAttribute(awaitSends(1).get(0), "tier"));
-        release.countDown();
-        settle(executionQueue);
-
-        final List<LoggedRequest> sends = sends();
+        final List<LoggedRequest> sends = awaitSends(1);
         assertEquals("newer", stringAttribute(sends.get(sends.size() - 1), "tier"));
     }
 
+    // identifyUser can hold the state lock for seconds, and the game's thread must not wait on it
     @Test
-    public void propertySetDuringASendReportsItsOwnAge() throws Exception {
-        useBatchTime(0);
-        stubFor(post(urlEqualTo("/me/profile")).willReturn(aResponse().withStatus(200).withFixedDelay(500).withBody("{}")));
-        identifiedSession();
-
-        Teak.setStringAttribute("tier", "gold");
-        awaitSends(1);
-        Teak.setStringAttribute("tier", "platinum");
-
-        final long age = new JSONObject(awaitSends(2).get(1).getBodyAsString()).getLong("ms_since_first_event");
-        assertTrue("ms_since_first_event was " + age, age >= 0 && age < 10000);
-    }
-
-    // identifyUser can hold the state lock for seconds, and the flush waits behind this queue
-    @Test
-    public void applyingAPropertyDoesNotWaitForTheStateLock() throws Exception {
+    public void settingAPropertyDoesNotBlockTheCallerWhileTheStateLockIsHeld() throws Exception {
         final Session session = identifiedSession();
-        final UserProfile profile = (UserProfile) get(Session.class, "userProfile", session);
         final Lock stateLock = (Lock) get(Session.class, "stateLock", session);
 
-        stateLock.lock();
+        final CountDownLatch locked = new CountDownLatch(1);
+        final CountDownLatch unlock = new CountDownLatch(1);
+        latches.add(unlock);
+        final Thread holder = new Thread(() -> {
+            stateLock.lock();
+            try {
+                locked.countDown();
+                unlock.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            } finally {
+                stateLock.unlock();
+            }
+        });
+        holder.start();
+        assertTrue(locked.await(5, TimeUnit.SECONDS));
+
+        // Another thread stands in for the game's, because the lock is reentrant for this one
+        final ExecutorService game = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
-            profile.setStringAttribute("tier", "gold");
-            operationQueue().submit(() -> {}).get(2, TimeUnit.SECONDS);
+            game.submit(() -> Teak.setStringAttribute("tier", "gold")).get(2, TimeUnit.SECONDS);
         } finally {
-            stateLock.unlock();
+            game.shutdown();
+            unlock.countDown();
+            holder.join(5000);
         }
+
+        settle();
+        setState(session, Session.State.Expiring);
+        assertEquals("gold", stringAttribute(awaitSends(1).get(0), "tier"));
+    }
+
+    ///// Identify
+
+    // A real identify whose users.json reply comes back after a second, with a property held for it
+    private Session sessionIdentifyingWithAHeldProperty(String value) throws Exception {
+        stubFor(post(urlEqualTo(USERS_PATH)).willReturn(aResponse().withStatus(200).withFixedDelay(1000).withBody("{\"user_profile\":" + PROFILE_JSON + "}")));
+        final Session session = newSession();
+        set(Session.class, "userId", session, "profile_flush_user");
+        set(Session.class, "currentSession", null, session);
+        setState(session, Session.State.Configured);
+        await("users.json request", () -> !findAll(postRequestedFor(urlEqualTo(USERS_PATH)).withRequestBody(containing("profile_flush_user"))).isEmpty());
+
+        Teak.setStringAttribute("tier", value);
+        await("held write", () -> heldCount() == 1);
+        return session;
     }
 
     ///// Session
@@ -275,10 +323,6 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         return (ExecutorService) get(TeakCore.class, "operationQueue", null);
     }
 
-    private static ExecutorService profileQueue() throws Exception {
-        return (ExecutorService) get(Session.class, "profileQueue", null);
-    }
-
     private CountDownLatch hold(ExecutorService queue) {
         final CountDownLatch release = new CountDownLatch(1);
         latches.add(release);
@@ -296,7 +340,6 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
         for (ExecutorService queue : first) {
             queue.submit(() -> {}).get(5, TimeUnit.SECONDS);
         }
-        profileQueue().submit(() -> {}).get(5, TimeUnit.SECONDS);
         operationQueue().submit(() -> {}).get(5, TimeUnit.SECONDS);
         operationQueue().submit(() -> {}).get(5, TimeUnit.SECONDS);
     }

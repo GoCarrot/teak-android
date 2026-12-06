@@ -81,6 +81,7 @@ public class UserProfile extends Request {
         }
     }
 
+    // The setters change the profile in place, so they run on TeakCore.operationQueue, where the send runs
     public void setNumericAttribute(@NonNull String key, double value) {
         setAttribute(this.numberAttributes, key, value);
     }
@@ -91,33 +92,28 @@ public class UserProfile extends Request {
 
     private void setAttribute(@NonNull final Map<String, Object> map, @NonNull final String key, @NonNull final Object value) {
         if (map.containsKey(key)) {
-            final long setTime = System.nanoTime();
+            boolean safeNotEqual = true;
+            try {
+                safeNotEqual = !value.equals(map.get(key));
+            } catch (Exception ignored) {
+            }
 
-            TeakCore.operationQueue.execute(() -> {
-                boolean safeNotEqual = true;
-                try {
-                    safeNotEqual = !value.equals(map.get(key));
-                } catch (Exception ignored) {
+            if (safeNotEqual) {
+                if (this.scheduledSend != null) {
+                    this.scheduledSend.cancel(false);
                 }
 
-                if (safeNotEqual) {
-                    if (UserProfile.this.scheduledSend != null) {
-                        UserProfile.this.scheduledSend.cancel(false);
-                    }
+                // Update value
+                map.put(key, value);
 
-                    // Update value
-                    map.put(key, value);
-
-                    if (UserProfile.this.firstSetTime == 0) {
-                        UserProfile.this.firstSetTime = setTime;
-                    }
-
-                    // A change made as the session ends goes now. Changes already waiting on this queue
-                    // run before that send and reschedule it, so they go out together.
-                    final long delayMs = UserProfile.this.session.isEnding() ? 0L : (long) (UserProfile.this.batch.time * 1000.0f);
-                    UserProfile.this.scheduledSend = TeakCore.operationQueue.schedule(UserProfile.this, delayMs, TimeUnit.MILLISECONDS);
+                if (this.firstSetTime == 0) {
+                    this.firstSetTime = System.nanoTime();
                 }
-            });
+
+                // A change made as the session ends goes now
+                final long delayMs = this.session.isExpiring() ? 0L : (long) (this.batch.time * 1000.0f);
+                this.scheduledSend = TeakCore.operationQueue.schedule(this, delayMs, TimeUnit.MILLISECONDS);
+            }
         }
     }
 

@@ -95,15 +95,11 @@ public class Session {
         }
     }
 
-    private volatile State state = State.Allocated;
+    private State state = State.Allocated;
     private State previousState = null;
     // Lock order: currentSessionLock, then stateLock
     private final InstrumentableReentrantLock stateLock = new InstrumentableReentrantLock();
     private final ExecutorService executionQueue = Executors.newSingleThreadExecutor();
-    // Property writes, and the profile flush as a session expires, pass through here on their way to
-    // TeakCore.operationQueue. They arrive in the order they were made, and the game's thread never
-    // waits on the session locks.
-    private static final ExecutorService profileQueue = Executors.newSingleThreadExecutor();
     // endregion
 
     // State: Created
@@ -178,12 +174,14 @@ public class Session {
         setState(State.Created);
     }
 
-    // Expiring or Expired, when the app may not be around long enough for a batch timer. Read without
-    // stateLock, which identifyUser can hold for seconds. A write applied before a transition is visible
-    // here is still ahead of that transition's flush on TeakCore.operationQueue.
-    boolean isEnding() {
-        final State current = this.state;
-        return current == State.Expiring || current == State.Expired;
+    // The app may not be around long enough for a batch timer
+    boolean isExpiring() {
+        this.stateLock.lock();
+        try {
+            return this.state == State.Expiring;
+        } finally {
+            this.stateLock.unlock();
+        }
     }
 
     private boolean hasExpired() {
@@ -258,18 +256,19 @@ public class Session {
 
                     userIdReadyRunnableQueueLock.lock();
                     try {
-                        for (WhenUserIdIsReadyRun runnable : userIdReadyRunnableQueue) {
-                            if (runnable.inline) {
-                                // Here rather than on executionQueue, so a newer write can't get ahead of it
-                                runnable.runOn(this);
-                            } else {
+                        final Iterator<WhenUserIdIsReadyRun> held = userIdReadyRunnableQueue.iterator();
+                        while (held.hasNext()) {
+                            final WhenUserIdIsReadyRun runnable = held.next();
+                            // Writes stay held until operationQueue releases them, in order with any newer one
+                            if (!runnable.inline) {
+                                held.remove();
                                 this.executionQueue.execute(runnable);
                             }
                         }
-                        userIdReadyRunnableQueue.clear();
                     } finally {
                         userIdReadyRunnableQueueLock.unlock();
                     }
+                    releaseHeldWritesOnOperationQueue();
 
                     // Run EventBus on the main thread
                     new Handler(Looper.getMainLooper()).post(Session::postQueuedUserIdReadyEvents);
@@ -301,9 +300,7 @@ public class Session {
 
                     // Send UserProfile to server
                     if (this.userProfile != null) {
-                        // Behind any property write already on its way, so that write is in this send
-                        final UserProfile profile = this.userProfile;
-                        profileQueue.execute(() -> TeakCore.operationQueue.execute(profile));
+                        TeakCore.operationQueue.execute(this.userProfile);
                     }
 
                     if (this.serverSessionId != null) {
@@ -583,7 +580,7 @@ public class Session {
                             if (Session.this.state == State.Expiring) {
                                 Session.this.previousState = State.UserIdentified;
                                 // No transition releases these until the game is back in the foreground
-                                runHeldInline(Session.this);
+                                releaseHeldWritesOnOperationQueue();
                             } else if (Session.this.state != State.UserIdentified) {
                                 Session.this.setState(State.UserIdentified);
                             }
@@ -837,7 +834,7 @@ public class Session {
 
     private static class WhenUserIdIsReadyRun implements Runnable {
         private final SessionRunnable runnable;
-        // Run by whichever thread releases it, under the session locks, instead of on executionQueue
+        // A property write: runs on TeakCore.operationQueue under the session locks, instead of on executionQueue
         private final boolean inline;
 
         WhenUserIdIsReadyRun(SessionRunnable runnable, boolean inline) {
@@ -932,10 +929,17 @@ public class Session {
         whenUserIdIsReadyRun(new WhenUserIdIsReadyRun(runnable, false), true);
     }
 
-    // For player property writes. Like whenUserIdIsOrWasReadyRun, but the runnable runs under the
-    // session locks, in call order, and must only hand its work to TeakCore.operationQueue.
+    // For player property writes. Like whenUserIdIsOrWasReadyRun, but the runnable runs on
+    // TeakCore.operationQueue, under the session locks, in the order the writes were made. The caller's
+    // thread never waits on those locks.
     public static void whenUserIdIsOrWasReadyWrite(@NonNull SessionRunnable runnable) {
-        profileQueue.execute(() -> whenUserIdIsReadyRun(new WhenUserIdIsReadyRun(runnable, true), true));
+        TeakCore.operationQueue.execute(() -> {
+            try {
+                whenUserIdIsReadyRun(new WhenUserIdIsReadyRun(runnable, true), true);
+            } catch (Exception e) {
+                Teak.log.exception(e);
+            }
+        });
     }
 
     // With orWas, a session that's Expiring after being identified counts as identified
@@ -948,11 +952,11 @@ public class Session {
                 final Session _lockedSession = currentSession;
                 _lockedSession.stateLock.lock();
                 try {
-                    final boolean ready = currentSession.state == State.UserIdentified ||
-                                          (orWas && currentSession.state == State.Expiring && currentSession.previousState == State.UserIdentified);
-                    if (!ready) {
+                    if (!currentSession.userIdIsReady(orWas)) {
                         holdUntilUserIdIsReady(runnable);
                     } else if (runnable.inline) {
+                        // Held writes are older than this one
+                        runHeldInline(currentSession);
                         runnable.runOn(currentSession);
                     } else {
                         currentSession.executionQueue.execute(runnable);
@@ -973,6 +977,37 @@ public class Session {
         } finally {
             userIdReadyRunnableQueueLock.unlock();
         }
+    }
+
+    // Held writes only ever run on operationQueue, so a newer write waiting there can't get ahead of them
+    private static void releaseHeldWritesOnOperationQueue() {
+        TeakCore.operationQueue.execute(() -> {
+            try {
+                currentSessionLock.lock();
+                try {
+                    final Session session = currentSession;
+                    if (session == null) return;
+                    session.stateLock.lock();
+                    try {
+                        if (session.userIdIsReady(true)) {
+                            runHeldInline(session);
+                        }
+                    } finally {
+                        session.stateLock.unlock();
+                    }
+                } finally {
+                    currentSessionLock.unlock();
+                }
+            } catch (Exception e) {
+                Teak.log.exception(e);
+            }
+        });
+    }
+
+    // With orWas, a session that's Expiring after being identified counts as identified. Needs stateLock.
+    private boolean userIdIsReady(boolean orWas) {
+        return this.state == State.UserIdentified ||
+            (orWas && this.state == State.Expiring && this.previousState == State.UserIdentified);
     }
 
     private static void runHeldInline(@NonNull Session session) {
