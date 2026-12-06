@@ -174,11 +174,11 @@ public class Session {
         setState(State.Created);
     }
 
-    // The app may not be around long enough for a batch timer
-    boolean isExpiring() {
+    // Expiring or Expired, when the app may not be around long enough for a batch timer
+    boolean isEnding() {
         this.stateLock.lock();
         try {
-            return this.state == State.Expiring;
+            return this.state == State.Expiring || this.state == State.Expired;
         } finally {
             this.stateLock.unlock();
         }
@@ -268,7 +268,7 @@ public class Session {
                     } finally {
                         userIdReadyRunnableQueueLock.unlock();
                     }
-                    releaseHeldWritesOnOperationQueue();
+                    releaseHeldWritesOnOperationQueue(this);
 
                     // Run EventBus on the main thread
                     new Handler(Looper.getMainLooper()).post(Session::postQueuedUserIdReadyEvents);
@@ -580,7 +580,7 @@ public class Session {
                             if (Session.this.state == State.Expiring) {
                                 Session.this.previousState = State.UserIdentified;
                                 // No transition releases these until the game is back in the foreground
-                                releaseHeldWritesOnOperationQueue();
+                                releaseHeldWritesOnOperationQueue(Session.this);
                             } else if (Session.this.state != State.UserIdentified) {
                                 Session.this.setState(State.UserIdentified);
                             }
@@ -931,38 +931,45 @@ public class Session {
 
     // For player property writes. Like whenUserIdIsOrWasReadyRun, but the runnable runs on
     // TeakCore.operationQueue, under the session locks, in the order the writes were made. The caller's
-    // thread never waits on those locks.
+    // thread never waits on those locks. The write is for the session that's current now, even if this
+    // queue is busy long enough for another session to replace it.
     public static void whenUserIdIsOrWasReadyWrite(@NonNull SessionRunnable runnable) {
+        final Session session = currentSession;
         TeakCore.operationQueue.execute(() -> {
             try {
-                whenUserIdIsReadyRun(new WhenUserIdIsReadyRun(runnable, true), true);
+                whenUserIdIsReadyRun(new WhenUserIdIsReadyRun(runnable, true), true, session);
             } catch (Exception e) {
                 Teak.log.exception(e);
             }
         });
     }
 
-    // With orWas, a session that's Expiring after being identified counts as identified
+    // With orWas, a session that's Expiring after being identified counts as identified. A write
+    // already has its session, if there was one when it was made.
     private static void whenUserIdIsReadyRun(@NonNull WhenUserIdIsReadyRun runnable, boolean orWas) {
+        whenUserIdIsReadyRun(runnable, orWas, null);
+    }
+
+    private static void whenUserIdIsReadyRun(@NonNull WhenUserIdIsReadyRun runnable, boolean orWas, @Nullable Session writeSession) {
         currentSessionLock.lock();
         try {
-            if (currentSession == null) {
+            final Session session = writeSession != null ? writeSession : currentSession;
+            if (session == null) {
                 holdUntilUserIdIsReady(runnable);
             } else {
-                final Session _lockedSession = currentSession;
-                _lockedSession.stateLock.lock();
+                session.stateLock.lock();
                 try {
-                    if (!currentSession.userIdIsReady(orWas)) {
+                    if (!(runnable.inline ? session.userIdIsReadyForWrite() : session.userIdIsReady(orWas))) {
                         holdUntilUserIdIsReady(runnable);
                     } else if (runnable.inline) {
                         // Held writes are older than this one
-                        runHeldInline(currentSession);
-                        runnable.runOn(currentSession);
+                        runHeldInline(session);
+                        runnable.runOn(session);
                     } else {
-                        currentSession.executionQueue.execute(runnable);
+                        session.executionQueue.execute(runnable);
                     }
                 } finally {
-                    _lockedSession.stateLock.unlock();
+                    session.stateLock.unlock();
                 }
             }
         } finally {
@@ -980,16 +987,14 @@ public class Session {
     }
 
     // Held writes only ever run on operationQueue, so a newer write waiting there can't get ahead of them
-    private static void releaseHeldWritesOnOperationQueue() {
+    private static void releaseHeldWritesOnOperationQueue(@NonNull Session session) {
         TeakCore.operationQueue.execute(() -> {
             try {
                 currentSessionLock.lock();
                 try {
-                    final Session session = currentSession;
-                    if (session == null) return;
                     session.stateLock.lock();
                     try {
-                        if (session.userIdIsReady(true)) {
+                        if (session.userIdIsReadyForWrite()) {
                             runHeldInline(session);
                         }
                     } finally {
@@ -1008,6 +1013,12 @@ public class Session {
     private boolean userIdIsReady(boolean orWas) {
         return this.state == State.UserIdentified ||
             (orWas && this.state == State.Expiring && this.previousState == State.UserIdentified);
+    }
+
+    // A write goes to the session it was made for, which can be Expired by the time it runs. That
+    // session's flush is behind it. Needs stateLock.
+    private boolean userIdIsReadyForWrite() {
+        return userIdIsReady(true) || (this.state == State.Expired && this.userProfile != null);
     }
 
     private static void runHeldInline(@NonNull Session session) {
@@ -1170,7 +1181,7 @@ public class Session {
     // endregion
 
     // region Current Session
-    private static Session currentSession;
+    private static volatile Session currentSession;
     private static final InstrumentableReentrantLock currentSessionLock = new InstrumentableReentrantLock();
 
     private static void getCurrentSession() {

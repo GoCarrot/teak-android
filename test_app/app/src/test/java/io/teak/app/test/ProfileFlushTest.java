@@ -130,16 +130,33 @@ public class ProfileFlushTest extends TeakHttpUnitTest {
     }
 
     @Test
-    public void propertySetOnceTheSessionHasExpiredStaysHeld() throws Exception {
+    public void propertySetOnASessionThatHasExpiredIsSentRightAway() throws Exception {
         final Session session = identifiedSession();
         setState(session, Session.State.Expiring);
         setState(session, Session.State.Expired);
 
         Teak.setStringAttribute("tier", "gold");
+
+        assertEquals("gold", stringAttribute(awaitSends(1).get(0), "tier"));
+        assertEquals(0, heldCount());
+    }
+
+    // The queue can be busy long enough for the session to be replaced before the write runs
+    @Test
+    public void propertyGoesToTheSessionItWasSetOnWhenTheSessionIsReplacedBeforeItRuns() throws Exception {
+        final Session session = identifiedSession();
+
+        final CountDownLatch release = hold(operationQueue());
+        Teak.setStringAttribute("tier", "gold");
+        final Method logout = Session.class.getDeclaredMethod("logout");
+        logout.setAccessible(true);
+        logout.invoke(null);
+        assertTrue("The session wasn't replaced", get(Session.class, "currentSession", null) != session);
+        release.countDown();
         settle();
 
-        assertEquals(1, heldCount());
-        assertEquals(0, sends().size());
+        assertEquals("gold", stringAttribute(awaitSends(1).get(0), "tier"));
+        assertEquals(0, heldCount());
     }
 
     // No transition to UserIdentified happens when the users.json reply lands while Expiring
