@@ -91,7 +91,7 @@ public class ProfileSeqTest extends TeakHttpUnitTest {
     }
 
     @Test
-    public void overlappingSendsCarryConsecutiveSeq() throws Exception {
+    public void successiveSendsCarryConsecutiveSeq() throws Exception {
         final UserProfile profile = profileFromUsersJson();
 
         onOperationQueue(() -> profile.setStringAttribute("tier", "gold"));
