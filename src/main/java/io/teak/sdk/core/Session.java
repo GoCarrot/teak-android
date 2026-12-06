@@ -97,6 +97,7 @@ public class Session {
 
     private volatile State state = State.Allocated;
     private State previousState = null;
+    // Lock order: currentSessionLock, then stateLock
     private final InstrumentableReentrantLock stateLock = new InstrumentableReentrantLock();
     private final ExecutorService executionQueue = Executors.newSingleThreadExecutor();
     // Property writes, and the profile flush as a session expires, pass through here on their way to
@@ -271,17 +272,7 @@ public class Session {
                     }
 
                     // Run EventBus on the main thread
-                    new Handler(Looper.getMainLooper()).post(() -> {
-                        userIdReadyEventBusQueueLock.lock();
-                        try {
-                            for (Object event : userIdReadyEventBusQueue) {
-                                EventBus.getDefault().post(event);
-                            }
-                            userIdReadyEventBusQueue.clear();
-                        } finally {
-                            userIdReadyEventBusQueueLock.unlock();
-                        }
-                    });
+                    new Handler(Looper.getMainLooper()).post(Session::postQueuedUserIdReadyEvents);
 
                     // Process deep link and/or rewards and send out events
                     processAttributionAndDispatchEvents();
@@ -517,6 +508,8 @@ public class Session {
 
                 Request.submit("/games/" + teakConfiguration.appConfiguration.appId + "/users.json", payload, Session.this,
                     (responseCode, responseBody) -> {
+                        // The user events posted below take currentSessionLock, so it's taken first
+                        Session.currentSessionLock.lock();
                         Session.this.stateLock.lock();
                         try {
                             JSONObject response = Helpers.fromResponseBody(responseBody, "users.json");
@@ -599,6 +592,7 @@ public class Session {
                             Teak.log.exception(e);
                         } finally {
                             Session.this.stateLock.unlock();
+                            Session.currentSessionLock.unlock();
                         }
                     });
             } finally {
@@ -871,8 +865,25 @@ public class Session {
         }
     }
 
+    // Taken under currentSessionLock, so don't call out while holding it
     private static final InstrumentableReentrantLock userIdReadyEventBusQueueLock = new InstrumentableReentrantLock();
     private static final ArrayList<Object> userIdReadyEventBusQueue = new ArrayList<>();
+
+    private static void postQueuedUserIdReadyEvents() {
+        final ArrayList<Object> events;
+        userIdReadyEventBusQueueLock.lock();
+        try {
+            events = new ArrayList<>(userIdReadyEventBusQueue);
+            userIdReadyEventBusQueue.clear();
+        } finally {
+            userIdReadyEventBusQueueLock.unlock();
+        }
+
+        // Subscribers may call into a user-id gate
+        for (Object event : events) {
+            EventBus.getDefault().post(event);
+        }
+    }
 
     public static void whenUserIdIsReadyPost(@NonNull Object event) {
         currentSessionLock.lock();
