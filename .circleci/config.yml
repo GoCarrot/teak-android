@@ -20,7 +20,7 @@ jobs:
           key: v1-{{ checksum "build.gradle" }}-{{ checksum  "test_app/build.gradle" }}-{{ checksum "Gemfile.lock" }}
       - run:
           name: Install Sentry CLI
-          command: curl -sL https://sentry.io/get-cli/ | bash
+          command: curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION=3 bash
       - run:
           name: Fix 'sdk.dir' in 'local.properties'
           command: |
@@ -100,7 +100,7 @@ jobs:
       - run: git fetch --tags
       - run:
           name: Install Sentry CLI
-          command: curl -sL https://sentry.io/get-cli/ | bash
+          command: curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION=3 bash
       - aws-cli/setup
       - attach_workspace:
           at: .
@@ -121,7 +121,7 @@ jobs:
       - run: git fetch --tags
       - run:
           name: Install Sentry CLI
-          command: curl -sL https://sentry.io/get-cli/ | bash
+          command: curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION=3 bash
       - aws-cli/setup
       - attach_workspace:
           at: .
