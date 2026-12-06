@@ -1015,8 +1015,8 @@ public class Session {
             (orWas && this.state == State.Expiring && this.previousState == State.UserIdentified);
     }
 
-    // A write goes to the session it was made for, which can be Expired by the time it runs. That
-    // session's flush is behind it. Needs stateLock.
+    // A write goes to the session it was made for, which can be Expired by the time it runs. Applied
+    // to that session's profile it's sent right away. Needs stateLock.
     private boolean userIdIsReadyForWrite() {
         return userIdIsReady(true) || (this.state == State.Expired && this.userProfile != null);
     }
