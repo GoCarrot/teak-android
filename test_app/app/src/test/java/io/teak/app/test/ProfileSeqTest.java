@@ -91,12 +91,12 @@ public class ProfileSeqTest extends TeakHttpUnitTest {
     }
 
     @Test
-    public void overlappingSendsCarryConsecutiveSeq() throws Exception {
+    public void successiveSendsCarryConsecutiveSeq() throws Exception {
         final UserProfile profile = profileFromUsersJson();
 
-        profile.setStringAttribute("tier", "gold");
+        onOperationQueue(() -> profile.setStringAttribute("tier", "gold"));
         awaitSends(1);
-        profile.setStringAttribute("tier", "platinum");
+        onOperationQueue(() -> profile.setStringAttribute("tier", "platinum"));
         final List<LoggedRequest> sends = awaitSends(2);
 
         // Raw body check: an integer, not "1" or 1.0
@@ -110,7 +110,7 @@ public class ProfileSeqTest extends TeakHttpUnitTest {
     public void resendKeepsSeq() throws Throwable {
         final UserProfile profile = profileFromUsersJson();
 
-        profile.setStringAttribute("tier", "gold");
+        onOperationQueue(() -> profile.setStringAttribute("tier", "gold"));
         awaitSends(1);
 
         final MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(Request.class, MethodHandles.lookup());
@@ -125,7 +125,7 @@ public class ProfileSeqTest extends TeakHttpUnitTest {
     public void contextGoesOutByteIdentical() throws Exception {
         final UserProfile profile = profileFromUsersJson();
 
-        profile.setStringAttribute("tier", "gold");
+        onOperationQueue(() -> profile.setStringAttribute("tier", "gold"));
         final String body = awaitSends(1).get(0).getBodyAsString();
 
         // Compare the wire text of the string, not a re-parsed value

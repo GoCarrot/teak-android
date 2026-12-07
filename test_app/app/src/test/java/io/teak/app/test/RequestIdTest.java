@@ -171,10 +171,10 @@ public class RequestIdTest extends TeakHttpUnitTest {
         constructor.setAccessible(true);
         final UserProfile userProfile = constructor.newInstance(Session.NullSession, profile);
 
-        userProfile.setStringAttribute("tier", "gold");
+        onOperationQueue(() -> userProfile.setStringAttribute("tier", "gold"));
         final List<String> first = awaitRequestIds("/me/profile", 1);
 
-        userProfile.setStringAttribute("tier", "platinum");
+        onOperationQueue(() -> userProfile.setStringAttribute("tier", "platinum"));
         final List<String> both = awaitRequestIds("/me/profile", 2);
 
         assertEquals(first.get(0), both.get(0));

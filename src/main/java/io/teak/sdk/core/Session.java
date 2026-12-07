@@ -173,6 +173,16 @@ public class Session {
         setState(State.Created);
     }
 
+    // In the background, where the app may not be around long enough for a batch timer
+    boolean isExpiring() {
+        this.stateLock.lock();
+        try {
+            return this.state == State.Expiring;
+        } finally {
+            this.stateLock.unlock();
+        }
+    }
+
     private boolean hasExpired() {
         this.stateLock.lock();
         try {
@@ -300,6 +310,9 @@ public class Session {
 
                 case Expired: {
                     TeakEvent.removeEventListener(this.teakEventListener);
+
+                    // Property writes made after this wait for the next player's profile
+                    UserProfile.deactivate(this.userProfile);
                 } break;
             }
 
@@ -530,6 +543,11 @@ public class Session {
                                     Session.this.userProfile = new UserProfile(Session.this, profile.toMap());
                                 } catch (Exception ignored) {
                                 }
+                            }
+
+                            // A late reply for a session that's been replaced mustn't take the next player's writes
+                            if (Session.this.state != State.Expired) {
+                                UserProfile.activate(Session.this.userProfile);
                             }
 
                             // Grab additional data

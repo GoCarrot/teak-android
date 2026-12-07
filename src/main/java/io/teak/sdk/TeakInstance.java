@@ -28,6 +28,7 @@ import io.teak.sdk.configuration.RemoteConfiguration;
 import io.teak.sdk.core.CallbackFuture;
 import io.teak.sdk.core.Session;
 import io.teak.sdk.core.TeakCore;
+import io.teak.sdk.core.UserProfile;
 import io.teak.sdk.event.LifecycleEvent;
 import io.teak.sdk.event.LogoutEvent;
 import io.teak.sdk.event.RemoteConfigurationEvent;
@@ -356,19 +357,11 @@ public class TeakInstance implements Unobfuscable {
     ///// Player profile
 
     void setNumericAttribute(final String attributeName, final double attributeValue) {
-        Session.whenUserIdIsReadyRun(session -> {
-            if (session.userProfile != null) {
-                session.userProfile.setNumericAttribute(attributeName, attributeValue);
-            }
-        });
+        UserProfile.setCurrentNumericAttribute(attributeName, attributeValue);
     }
 
     void setStringAttribute(final String attributeName, final String attributeValue) {
-        Session.whenUserIdIsReadyRun(session -> {
-            if (session.userProfile != null) {
-                session.userProfile.setStringAttribute(attributeName, attributeValue);
-            }
-        });
+        UserProfile.setCurrentStringAttribute(attributeName, attributeValue);
     }
 
     ///// Notifications and Settings

@@ -76,7 +76,8 @@ public class Utf8BodyTest extends TeakHttpUnitTest {
 
         final Constructor<UserProfile> constructor = UserProfile.class.getDeclaredConstructor(Session.class, Map.class);
         constructor.setAccessible(true);
-        constructor.newInstance(Session.NullSession, profile).setStringAttribute("name", VALUE);
+        final UserProfile userProfile = constructor.newInstance(Session.NullSession, profile);
+        onOperationQueue(() -> userProfile.setStringAttribute("name", VALUE));
 
         final long deadline = System.currentTimeMillis() + 5000;
         List<LoggedRequest> requests;
