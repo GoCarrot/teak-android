@@ -27,8 +27,8 @@ android {
         unitTests.returnDefaultValues = true
 
         unitTests.all {
-            // A request that failed in one test class is retried for up to 40s, so each class gets
-            // its own JVM to keep that off the next one's mock server
+            // A request that failed in one test class keeps retrying after that class ends, so each
+            // class gets its own JVM to keep the resends off the next one's mock server
             forkEvery = 1
             testLogging {
                 exceptionFormat "full"
