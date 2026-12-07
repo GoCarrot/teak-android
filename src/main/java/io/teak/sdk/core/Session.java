@@ -173,12 +173,14 @@ public class Session {
         setState(State.Created);
     }
 
-    // In the background, when the app may not be around long enough for a batch timer. Set before
-    // the flush is queued, so a write queued behind the flush sees it.
-    private volatile boolean expiring = false;
-
+    // In the background, where the app may not be around long enough for a batch timer
     boolean isExpiring() {
-        return this.expiring;
+        this.stateLock.lock();
+        try {
+            return this.state == State.Expiring;
+        } finally {
+            this.stateLock.unlock();
+        }
     }
 
     private boolean hasExpired() {
@@ -217,8 +219,6 @@ public class Session {
                 Teak.log.e("session.invalid_state", mm.h("state", this.state, "new_state", newState, "session_id", this.sessionId));
                 return false;
             }
-
-            this.expiring = newState == State.Expiring || newState == State.Expired;
 
             ArrayList<Object[]> invalidValuesForTransition = new ArrayList<>();
 
