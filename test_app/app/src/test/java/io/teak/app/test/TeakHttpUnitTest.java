@@ -33,7 +33,6 @@ import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
-import static com.github.tomakehurst.wiremock.client.WireMock.urlMatching;
 import static com.github.tomakehurst.wiremock.client.WireMock.verify;
 import static org.mockito.Mockito.mock;
 
@@ -66,9 +65,6 @@ public class TeakHttpUnitTest extends TeakUnitTest {
     @Before
     public void resetWireMock() {
         WireMock.reset();
-        // A session from an earlier test whose identify got no reply resends it on the retry ladder,
-        // possibly into this test's server. The 404 ends the ladder; a test's own stub wins.
-        stubFor(post(urlMatching("/games/.*/users.json")).atPriority(10).willReturn(aResponse().withStatus(404)));
     }
 
     // UserProfile's setters change the profile in place, so they run on the queue its sends run on
