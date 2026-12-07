@@ -84,8 +84,9 @@ public class UserProfile extends Request {
         }
     }
 
-    // A retry re-sends the payload as it was, bypassing the gate in run() that a retry would otherwise
-    // hit with no pending send. A newer send carries the whole attribute set, so it replaces the retry.
+    // A retry re-sends this profile under the same profile_seq, bypassing the gate in run() that a retry
+    // would otherwise hit with no pending send. A newer send carries the whole attribute set, so it
+    // replaces the retry.
     @Override
     protected void scheduleRetry(long delayMs) {
         final int seq = this.profileSeq;
