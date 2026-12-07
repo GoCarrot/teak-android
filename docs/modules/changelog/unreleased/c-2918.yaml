@@ -1,2 +1,2 @@
 bug:
-  - "A player property update that gets a server error or no reply is now retried when the server has set retries for it. Before, the retry sent nothing and the update waited for the next property change."
+  - "A player property update that gets a server error or no reply is now retried. Before, the retry sent nothing and the update waited for the next property change."

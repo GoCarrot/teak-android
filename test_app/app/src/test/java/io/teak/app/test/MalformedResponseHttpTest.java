@@ -46,6 +46,7 @@ public class MalformedResponseHttpTest extends TeakHttpUnitTest {
 
     @Test
     public void htmlBodyFromEndpointFallsBackToEmptyJsonAndLogsBreadcrumb() throws Throwable {
+        Request.setTeakApiKey("test_teak_api_key");
         stubFor(post(urlEqualTo("/me/channel_state.json"))
             .willReturn(aResponse()
                 .withStatus(200)

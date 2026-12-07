@@ -32,6 +32,7 @@ import io.teak.sdk.json.JSONObject;
 public class Request implements Runnable {
     public static final int DEFAULT_PORT = 443;
     public static final int MOCKED_PORT = 8080;
+    private static final String PARSNIP_HOSTNAME = "parsnip.gocarrot.com";
     private final String endpoint;
     private final String hostname;
     private final String method;
@@ -56,9 +57,11 @@ public class Request implements Runnable {
         float[] times;
         int retryIndex;
 
+        // The ladder for an endpoint the server's settings don't give one. Settings can turn
+        // retries off for an endpoint with an empty `times`.
         RetryConfiguration() {
-            this.jitter = 0.0f;
-            this.times = new float[] {};
+            this.jitter = 2.0f;
+            this.times = new float[] {2.0f, 10.0f, 30.0f};
             this.retryIndex = 0;
         }
     }
@@ -370,7 +373,7 @@ public class Request implements Runnable {
 
         BatchedRequest batch = null;
 
-        if ("parsnip.gocarrot.com".equals(hostname) &&
+        if (PARSNIP_HOSTNAME.equals(hostname) &&
             !("/notification_received".equals(endpoint))) {
             batch = BatchedParsnipRequest.getCurrentBatch(hostname, session);
         } else if ("/me/events".equals(endpoint)) {
@@ -418,6 +421,11 @@ public class Request implements Runnable {
         boolean blackhole = false;
         RetryConfiguration retry = new RetryConfiguration();
         BatchConfiguration batch = new BatchConfiguration();
+
+        // Notification receipts and push health checks aren't resent unless settings ask for it
+        if (PARSNIP_HOSTNAME.equals(hostname)) {
+            retry.times = new float[] {};
+        }
 
         // Configure if possible
         try {
@@ -633,14 +641,26 @@ public class Request implements Runnable {
             if (delay < 0.0f) delay = 0.0f;
 
             this.retry.retryIndex++;
+            Teak.log.i("request.retry", retryLogData(responseCode));
 
             scheduleRetry((long) (delay * 1000.0f));
         } else {
+            if (responseCode >= 500) {
+                // Nothing left to retry with, so this failure is dropped
+                Teak.log.e("request.retry.exhausted", retryLogData(responseCode));
+            }
             this.completed = true;
             if (this.callback != null) {
                 this.callback.onRequestCompleted(responseCode, responseBody);
             }
         }
+    }
+
+    private Map<String, Object> retryLogData(int responseCode) {
+        final Map<String, Object> data = this.toMap();
+        data.remove("payload");
+        data.put("status", responseCode);
+        return data;
     }
 
     // Re-runs this request after a 5xx. A subclass that sends from somewhere other than

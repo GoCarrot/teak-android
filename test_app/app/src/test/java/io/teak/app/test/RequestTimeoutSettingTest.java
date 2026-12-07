@@ -95,8 +95,10 @@ public class RequestTimeoutSettingTest extends TeakHttpUnitTest {
     }
 
     private static RemoteConfiguration mockedConfig(JSONObject settings) {
+        // No retries, so a timed out request reports its failure right away
+        final JSONObject endpoints = new JSONObject("{\"127.0.0.1\":{\"/test/slow\":{\"retry\":{\"times\":[]}}}}");
         return new RemoteConfiguration(mock(AppConfiguration.class), "127.0.0.1", null, null,
-            "mock_gcm_sender_id", "mock_firebase_app_id", false, false, null, null,
+            "mock_gcm_sender_id", "mock_firebase_app_id", false, false, endpoints, null,
             600, new ArrayList<Teak.Channel.Category>(), true, RemoteConfiguration.parseRequestTimeoutMs(settings));
     }
 

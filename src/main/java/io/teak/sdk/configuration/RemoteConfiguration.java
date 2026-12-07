@@ -78,22 +78,6 @@ public class RemoteConfiguration {
                                                       +
                                                       "        \"count\":50\n"
                                                       +
-                                                      "      },\n"
-                                                      +
-                                                      "      \"retry\":{  \n"
-                                                      +
-                                                      "        \"times\":[  \n"
-                                                      +
-                                                      "          10,\n"
-                                                      +
-                                                      "          20,\n"
-                                                      +
-                                                      "          30\n"
-                                                      +
-                                                      "        ],\n"
-                                                      +
-                                                      "        \"jitter\":6\n"
-                                                      +
                                                       "      }\n"
                                                       +
                                                       "    },\n"
