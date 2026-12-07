@@ -19,6 +19,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -27,6 +28,7 @@ import androidx.work.Data;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
+import androidx.work.Operation;
 import androidx.work.WorkManager;
 import io.teak.sdk.IObjectFactory;
 import io.teak.sdk.Teak;
@@ -38,6 +40,7 @@ import io.teak.sdk.json.JSONObject;
 public class Raven implements Thread.UncaughtExceptionHandler {
     public static final String LOG_TAG = "Teak.Raven";
     private static final String TEAK_SENTRY_PROGUARD_UUID = "io_teak_sentry_proguard_uuid";
+    private static final long CRASH_REPORT_STORE_TIMEOUT_MS = 2000;
 
     public static class ReportTestException extends Exception {
         public ReportTestException(@NonNull String version) {
@@ -200,21 +203,36 @@ public class Raven implements Thread.UncaughtExceptionHandler {
 
     @Override
     public void uncaughtException(@NonNull Thread thread, @NonNull Throwable ex) {
-        if (!(ex instanceof OutOfMemoryError)) {
-            // Emit the observable log event for parity with the caught path (Log.exception).
-            // reportToRaven=false: this handler reports to Sentry itself on the next line, so the
-            // false avoids a duplicate report through the SDK Raven. Signal-prefixed throwables are
-            // skipped here exactly as reportException skips them, so a native crash emits no event.
-            // Guarded because this is the last-resort handler: the synchronous host LogListener is
-            // the only host code on this path, so a throwing listener would escape and suppress the
-            // Sentry crash report below. Swallow it -- don't re-log, the log system is what threw.
-            if (!Raven.shouldSuppressThrowable(ex)) {
-                try {
-                    Teak.log.exception(ex, false);
-                } catch (Throwable ignored) {
+        try {
+            if (!(ex instanceof OutOfMemoryError)) {
+                // Emit the observable log event for parity with the caught path (Log.exception).
+                // reportToRaven=false: this handler reports to Sentry itself below, so the false
+                // avoids a duplicate report through the SDK Raven. Signal-prefixed throwables are
+                // skipped here exactly as reportException skips them, so a native crash emits no event.
+                // Guarded because the synchronous host LogListener is host code on this path, and a
+                // throwing listener would suppress the Sentry crash report below. Swallow it -- don't
+                // re-log, the log system is what threw.
+                if (!Raven.shouldSuppressThrowable(ex)) {
+                    try {
+                        Teak.log.exception(ex, false);
+                    } catch (Throwable ignored) {
+                    }
+                }
+
+                // The previous handler may end the process, and WorkManager stores the report on
+                // its own thread, so wait for that before handing off.
+                final Operation stored = reportException(ex, null);
+                if (stored != null) {
+                    stored.getResult().get(CRASH_REPORT_STORE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                 }
             }
-            reportException(ex, null);
+        } catch (Throwable t) {
+            Log.e(LOG_TAG, "Unable to report uncaught exception. " + Log.getStackTraceString(t));
+        } finally {
+            // The host's crash reporter, or the platform handler which ends the process.
+            if (previousUncaughtExceptionHandler != null) {
+                previousUncaughtExceptionHandler.uncaughtException(thread, ex);
+            }
         }
     }
 
@@ -315,9 +333,11 @@ public class Raven implements Thread.UncaughtExceptionHandler {
         return exception;
     }
 
-    public void reportException(Throwable t, Map<String, Object> extras) {
+    // Returns the pending WorkManager enqueue, or null if nothing was enqueued.
+    @Nullable
+    public Operation reportException(Throwable t, Map<String, Object> extras) {
         if (t == null) {
-            return;
+            return null;
         }
 
         Throwable throwable = t;
@@ -329,7 +349,7 @@ public class Raven implements Thread.UncaughtExceptionHandler {
         ArrayList<Object> exceptions = new ArrayList<>();
         Map<String, Object> exception = Raven.throwableToMap(throwable);
         if (exception == null) {
-            return;
+            return null;
         }
 
         exceptions.add(exception);
@@ -342,12 +362,13 @@ public class Raven implements Thread.UncaughtExceptionHandler {
                 if (this.endpoint == null) {
                     this.queuedReports.add(report);
                 } else {
-                    report.send();
+                    return report.send();
                 }
             }
         } catch (Exception e) {
             Log.e(LOG_TAG, "Unable to report Teak SDK exception. " + Log.getStackTraceString(t) + "\n" + Log.getStackTraceString(e));
         }
+        return null;
     }
 
     public void addBreadcrumb(@NonNull String level, @NonNull String message, @Nullable Map<String, Object> data) {
@@ -480,11 +501,12 @@ public class Raven implements Thread.UncaughtExceptionHandler {
             this.breadcrumbSnapshot = Raven.this.snapshotBreadcrumbs();
         }
 
-        void send() {
+        @Nullable
+        Operation send() {
             final Data data = this.toData();
             if (data == null) {
                 // toData() already logged loudly; don't enqueue a null-Data request.
-                return;
+                return null;
             }
             final Constraints constraints = new Constraints.Builder()
                                                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -493,7 +515,7 @@ public class Raven implements Thread.UncaughtExceptionHandler {
                                                    .setInputData(data)
                                                    .setConstraints(constraints)
                                                    .build();
-            WorkManager.getInstance(Raven.this.applicationContext)
+            return WorkManager.getInstance(Raven.this.applicationContext)
                 .enqueueUniqueWork(this.uuid, ExistingWorkPolicy.KEEP, request);
         }
 

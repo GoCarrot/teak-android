@@ -73,7 +73,7 @@ public class UncaughtExceptionChainTest extends TeakUnitTest {
 
     @SuppressWarnings("unchecked")
     private static <T extends Throwable> void sneakyThrow(Throwable ex) throws T {
-        throw(T) ex;
+        throw (T) ex;
     }
 
     private static Object field(Raven raven, String name) throws Exception {

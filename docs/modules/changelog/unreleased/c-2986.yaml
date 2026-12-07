@@ -1,0 +1,2 @@
+bug:
+  - "Fixed uncaught exceptions never reaching your own crash reporter, or ending the app, when an app Sentry DSN is set in the Teak dashboard."
