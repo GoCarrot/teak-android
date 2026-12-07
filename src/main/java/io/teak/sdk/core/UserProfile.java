@@ -84,6 +84,18 @@ public class UserProfile extends Request {
         }
     }
 
+    // A retry re-sends the payload as it was, bypassing the gate in run() that a retry would otherwise
+    // hit with no pending send. A newer send carries the whole attribute set, so it replaces the retry.
+    @Override
+    protected void scheduleRetry(long delayMs) {
+        final int seq = this.profileSeq;
+        TeakCore.operationQueue.schedule(() -> {
+            if (seq == this.profileSeq) {
+                UserProfile.super.run();
+            }
+        }, delayMs, TimeUnit.MILLISECONDS);
+    }
+
     // Property writes go to the profile of the player identified now. Made while there isn't one, they're
     // held, in order, until the next one is. Only touched on TeakCore.operationQueue, the queue the
     // profile is changed and sent on, so a write made before the session ends is in its flush.

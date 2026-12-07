@@ -634,13 +634,19 @@ public class Request implements Runnable {
 
             this.retry.retryIndex++;
 
-            Request.requestExecutor.schedule(this, (long) (delay * 1000.0f), TimeUnit.MILLISECONDS);
+            scheduleRetry((long) (delay * 1000.0f));
         } else {
             this.completed = true;
             if (this.callback != null) {
                 this.callback.onRequestCompleted(responseCode, responseBody);
             }
         }
+    }
+
+    // Re-runs this request after a 5xx. A subclass that sends from somewhere other than
+    // requestExecutor, or that gates run(), overrides this to get its retry to Request.run().
+    protected void scheduleRetry(long delayMs) {
+        Request.requestExecutor.schedule(this, delayMs, TimeUnit.MILLISECONDS);
     }
 
     // run() couldn't deliver a reply: tell the caller with the same reply a dropped connection gets.
@@ -658,10 +664,12 @@ public class Request implements Runnable {
     }
 
     // A retry re-runs this object and keeps its id. A request object that is sent again with
-    // new content calls this first, so the server doesn't treat the new send as a duplicate.
+    // new content calls this first, so the server doesn't treat the new send as a duplicate. It also
+    // starts the retry ladder over.
     protected void renewRequestId() {
         this.requestId = newRequestId();
         this.completed = false;
+        this.retry.retryIndex = 0;
     }
 
     private Map<String, Object> toMap() {

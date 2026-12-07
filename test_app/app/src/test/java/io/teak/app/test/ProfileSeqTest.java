@@ -1,14 +1,12 @@
 package io.teak.app.test;
 
+import com.github.tomakehurst.wiremock.stubbing.Scenario;
 import com.github.tomakehurst.wiremock.verification.LoggedRequest;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -52,14 +50,34 @@ public class ProfileSeqTest extends TeakHttpUnitTest {
         field.setAccessible(true);
         originalRemoteConfiguration = (RemoteConfiguration) field.get(null);
 
-        final JSONObject endpoints = new JSONObject("{\"127.0.0.1\":{\"/me/profile\":{\"batch\":{\"time\":0}}}}");
+        configureRetryTimes("0");
+        stubFor(post(urlEqualTo("/me/profile")).willReturn(aResponse().withStatus(200).withBody("{}")));
+    }
+
+    // Retry ladder for /me/profile, as remote config would send it
+    private void configureRetryTimes(String times) throws Exception {
+        final Field field = Request.class.getDeclaredField("remoteConfiguration");
+        field.setAccessible(true);
+        final JSONObject endpoints = new JSONObject("{\"127.0.0.1\":{\"/me/profile\":{\"batch\":{\"time\":0},"
+            + "\"retry\":{\"times\":[" + times + "],\"jitter\":0}}}}");
         final RemoteConfiguration remoteConfiguration =
             new RemoteConfiguration(mock(AppConfiguration.class), "127.0.0.1", null, null,
                 "mock_gcm_sender_id", "mock_firebase_app_id", false, false, endpoints, null,
                 600, new ArrayList<Teak.Channel.Category>(), true);
         field.set(null, remoteConfiguration);
+    }
 
-        stubFor(post(urlEqualTo("/me/profile")).willReturn(aResponse().withStatus(200).withBody("{}")));
+    // Answers the nth /me/profile POST with statuses[n], then 200
+    private static void respondWith(int... statuses) {
+        for (int i = 0; i < statuses.length; i++) {
+            stubFor(post(urlEqualTo("/me/profile")).inScenario("profile")
+                        .whenScenarioStateIs(i == 0 ? Scenario.STARTED : "step" + i)
+                        .willReturn(aResponse().withStatus(statuses[i]).withBody("{}"))
+                        .willSetStateTo("step" + (i + 1)));
+        }
+        stubFor(post(urlEqualTo("/me/profile")).inScenario("profile")
+                    .whenScenarioStateIs("step" + statuses.length)
+                    .willReturn(aResponse().withStatus(200).withBody("{}")));
     }
 
     @After
@@ -104,23 +122,6 @@ public class ProfileSeqTest extends TeakHttpUnitTest {
         assertTrue(sends.get(1).getBodyAsString(), sends.get(1).getBodyAsString().matches(".*\"profile_seq\":2[,}].*"));
     }
 
-    // 4.3-stable never resends a profile after a 5xx, so this re-runs Request.run on the sent
-    // object, which is what a retry does, to show the resend doesn't take a new number.
-    @Test
-    public void resendKeepsSeq() throws Throwable {
-        final UserProfile profile = profileFromUsersJson();
-
-        onOperationQueue(() -> profile.setStringAttribute("tier", "gold"));
-        awaitSends(1);
-
-        final MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(Request.class, MethodHandles.lookup());
-        final MethodHandle superRun = lookup.findSpecial(Request.class, "run", MethodType.methodType(void.class), Request.class);
-        superRun.invoke((Request) profile);
-
-        final List<LoggedRequest> sends = awaitSends(2);
-        assertEquals(1, new JSONObject(sends.get(1).getBodyAsString()).getInt("profile_seq"));
-    }
-
     @Test
     public void contextGoesOutByteIdentical() throws Exception {
         final UserProfile profile = profileFromUsersJson();
@@ -131,5 +132,52 @@ public class ProfileSeqTest extends TeakHttpUnitTest {
         // Compare the wire text of the string, not a re-parsed value
         assertTrue(body, body.contains("\"context\":" + JSONObject.quote(CONTEXT)));
         assertEquals(CONTEXT, new JSONObject(body).getString("context"));
+    }
+
+    @Test
+    public void retryAfterServerErrorResendsSamePayload() throws Exception {
+        respondWith(500, 200);
+        final UserProfile profile = profileFromUsersJson();
+
+        onOperationQueue(() -> profile.setStringAttribute("tier", "gold"));
+        final List<LoggedRequest> sends = awaitSends(2);
+
+        final JSONObject first = new JSONObject(sends.get(0).getBodyAsString());
+        final JSONObject second = new JSONObject(sends.get(1).getBodyAsString());
+        assertEquals(1, first.getInt("profile_seq"));
+        assertEquals(1, second.getInt("profile_seq"));
+        assertEquals("gold", second.getJSONObject("string_attributes").getString("tier"));
+        assertEquals(first.getString("request_id"), second.getString("request_id"));
+    }
+
+    @Test
+    public void eachSendGetsItsOwnRetries() throws Exception {
+        respondWith(500, 200, 500, 200);
+        final UserProfile profile = profileFromUsersJson();
+
+        onOperationQueue(() -> profile.setStringAttribute("tier", "gold"));
+        awaitSends(2);
+        onOperationQueue(() -> profile.setStringAttribute("tier", "platinum"));
+        final List<LoggedRequest> sends = awaitSends(4);
+
+        assertEquals(2, new JSONObject(sends.get(2).getBodyAsString()).getInt("profile_seq"));
+        assertEquals(2, new JSONObject(sends.get(3).getBodyAsString()).getInt("profile_seq"));
+    }
+
+    @Test
+    public void retryIsDroppedOnceANewerSendRuns() throws Exception {
+        configureRetryTimes("0.5");
+        respondWith(500, 200);
+        final UserProfile profile = profileFromUsersJson();
+
+        onOperationQueue(() -> profile.setStringAttribute("tier", "gold"));
+        awaitSends(1);
+        onOperationQueue(() -> profile.setStringAttribute("tier", "platinum"));
+        awaitSends(2);
+
+        // Past the retry's delay, the newer send is the last one out
+        Thread.sleep(1000);
+        final List<LoggedRequest> sends = awaitSends(2);
+        assertEquals(2, new JSONObject(sends.get(1).getBodyAsString()).getInt("profile_seq"));
     }
 }
