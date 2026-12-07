@@ -1,0 +1,2 @@
+bug:
+  - "Fixed a possible crash in minified (R8) apps when Teak logged one of its own errors, such as malformed JSON in a notification."
