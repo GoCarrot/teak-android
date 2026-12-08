@@ -17,9 +17,11 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
+import io.teak.sdk.Helpers;
 import io.teak.sdk.Request;
 import io.teak.sdk.Teak;
 import io.teak.sdk.TeakConfiguration;
@@ -27,6 +29,7 @@ import io.teak.sdk.TeakEvent;
 import io.teak.sdk.TeakInstance;
 import io.teak.sdk.configuration.AppConfiguration;
 import io.teak.sdk.configuration.RemoteConfiguration;
+import io.teak.sdk.core.LaunchDataSource;
 import io.teak.sdk.core.Session;
 import io.teak.sdk.core.TeakCore;
 import io.teak.sdk.core.UserProfile;
@@ -42,9 +45,13 @@ import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.ArgumentMatchers.any;
 
 /**
  * What a launch hears while settings.json and users.json are still being retried.
@@ -85,7 +92,7 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
 
     @Test
     public void identifyCallsBackOnTheFirstFailureAndAgainWhenTheResendAnswers() throws Exception {
-        usersFailsThen("{\"country_code\":\"AA\",\"deep_link\":\"https://example.com/late\",\"user_profile\":" + PROFILE_JSON + "}");
+        usersFailsThen("{\"country_code\":\"AA\",\"user_profile\":" + PROFILE_JSON + "}");
         stubFor(post(urlEqualTo("/me/profile")).willReturn(aResponse().withStatus(200).withBody("{}")));
         final Session session = identifyingSession();
         Teak.setStringAttribute("tier", "gold");
@@ -105,8 +112,28 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         assertEquals("AA", get(Session.class, "countryCode", session));
         assertEquals(0, heldCount());
         await("the held write", () -> !findAll(postRequestedFor(urlEqualTo("/me/profile")).withRequestBody(containing("gold"))).isEmpty());
-        // Routing a deep link a second time can claim its reward again
-        assertNull(get(Session.class, "launchDataSource", session));
+    }
+
+    // The launch is routed on the first failure, and routing it again can claim its reward twice
+    @Test
+    public void retriedAnswerDoesNotRouteItsDeepLink() throws Exception {
+        usersFailsThen("{\"country_code\":\"AA\",\"deep_link\":\"https://example.com/late\"}");
+        final Teak.AttributedLaunchData launchData = mock(Teak.AttributedLaunchData.class);
+        final Constructor<LaunchDataSource> constructor = LaunchDataSource.class.getDeclaredConstructor(Future.class);
+        constructor.setAccessible(true);
+        final LaunchDataSource source = constructor.newInstance(Helpers.futureForValue((Teak.LaunchData) launchData));
+        final Session session = newSession();
+        set(Session.class, "launchDataSource", session, source);
+        // Dispatching it would wait on deep link registration, which never happens here
+        set(Session.class, "launchAttributionProcessed", session, true);
+        configure(session);
+
+        await("resend", () -> userSends().size() == 2);
+        drainRequests();
+
+        assertEquals("AA", get(Session.class, "countryCode", session));
+        verify(launchData, never()).mergeDeepLink(any());
+        assertSame(source, get(Session.class, "launchDataSource", session));
     }
 
     @Test
@@ -286,13 +313,17 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
     // A real identify, on its way
     private static Session identifyingSession() throws Exception {
         final Session session = newSession();
+        configure(session);
+        return session;
+    }
+
+    private static void configure(Session session) throws Exception {
         set(Session.class, "userId", session, "launch_retry_user");
         set(Session.class, "currentSession", null, session);
         final Method setState = Session.class.getDeclaredMethod("setState", Session.State.class);
         setState.setAccessible(true);
         assertTrue((Boolean) setState.invoke(session, Session.State.Configured));
         await("users.json", () -> !userSends().isEmpty());
-        return session;
     }
 
     private static void identify(Session session) throws Exception {
