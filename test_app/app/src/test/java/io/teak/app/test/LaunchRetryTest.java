@@ -49,6 +49,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -102,7 +103,7 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
 
         assertTrue("The queued call waited for the resend", queuedCall.await(2, TimeUnit.SECONDS));
         assertEquals(1, userSends().size());
-        assertTrue("No user data event", userDataEventQueued());
+        assertTrue("No user data event", queued(Teak.UserDataEvent.class));
         settle();
         assertEquals("The write made while identifying was dropped", 1, heldCount());
 
@@ -219,6 +220,42 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         assertNull(get(Session.class, "countryCode", session));
     }
 
+    // Offline, a claim is as slow as its retries, and the rest of the session can't wait for it
+    @Test
+    public void rewardClaimInFlightDoesNotHoldTheSessionQueue() throws Exception {
+        // Blackholed, so the claim never reaches the real rewards host
+        useEndpoints("{\"rewards.gocarrot.com\":{\"/launch_reward/clicks\":{\"blackhole\":true}}}");
+        // isEnabled() isn't visible from here
+        Teak.Instance = mock(TeakInstance.class,
+            invocation -> "isEnabled".equals(invocation.getMethod().getName()) ? true : RETURNS_DEFAULTS.answer(invocation));
+        final Session session = newSession();
+        set(Session.class, "userId", session, "launch_retry_user");
+        set(Session.class, "state", session, Session.State.UserIdentified);
+        set(Session.class, "currentSession", null, session);
+        final Teak.AttributedLaunchData launchData = mock(Teak.AttributedLaunchData.class);
+        set(Teak.AttributedLaunchData.class, "rewardId", launchData, "launch_reward");
+
+        final CountDownLatch claimAnswered = new CountDownLatch(1);
+        ((ExecutorService) get(Request.class, "requestExecutor", null)).execute(() -> {
+            try {
+                claimAnswered.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+        });
+        final Method claim = Session.class.getDeclaredMethod("checkLaunchDataForRewardAndPostEvents", Teak.AttributedLaunchData.class);
+        claim.setAccessible(true);
+        claim.invoke(session, launchData);
+
+        final CountDownLatch laterCall = new CountDownLatch(1);
+        Session.whenUserIdIsReadyRun(s -> laterCall.countDown());
+        assertTrue("The session queue waited for the claim", laterCall.await(2, TimeUnit.SECONDS));
+
+        // Out of UserIdentified, an event is queued where it can be seen
+        set(Session.class, "state", session, Session.State.Expiring);
+        claimAnswered.countDown();
+        await("reward event", () -> queued(Teak.RewardClaimEvent.class));
+    }
+
     // An outage page isn't JSON, and a launch still has to be configured
     @Test
     public void settingsDefaultsApplyOnTheFirstFailureAndTheRealOnesWhenTheyArrive() throws Exception {
@@ -306,10 +343,13 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
             times.append(times.length() == 0 ? "" : ",").append(s);
         }
         final String retry = "{\"retry\":{\"jitter\":0,\"times\":[" + times + "]}}";
-        final JSONObject endpoints = new JSONObject("{\"127.0.0.1\":{\"" + USERS_PATH + "\":" + retry + ",\"" + SETTINGS_PATH + "\":" + retry + "}}");
+        useEndpoints("{\"127.0.0.1\":{\"" + USERS_PATH + "\":" + retry + ",\"" + SETTINGS_PATH + "\":" + retry + "}}");
+    }
+
+    private static void useEndpoints(String endpoints) throws Exception {
         set(Request.class, "remoteConfiguration", null,
             new RemoteConfiguration(mock(AppConfiguration.class), "127.0.0.1", null, null,
-                "mock_gcm_sender_id", "mock_firebase_app_id", false, false, endpoints, null,
+                "mock_gcm_sender_id", "mock_firebase_app_id", false, false, new JSONObject(endpoints), null,
                 0, new ArrayList<Teak.Channel.Category>(), true));
     }
 
@@ -359,9 +399,9 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         return (Session.State) read(Session.class, "state", session);
     }
 
-    private static boolean userDataEventQueued() throws Exception {
-        for (Object event : (List<?>) get(Session.class, "userIdReadyEventBusQueue", null)) {
-            if (event instanceof Teak.UserDataEvent) return true;
+    private static boolean queued(Class<?> type) {
+        for (Object event : (List<?>) read(Session.class, "userIdReadyEventBusQueue", null)) {
+            if (type.isInstance(event)) return true;
         }
         return false;
     }

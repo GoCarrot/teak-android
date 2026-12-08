@@ -22,7 +22,6 @@ import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -1142,18 +1141,10 @@ public class Session {
     private void checkLaunchDataForRewardAndPostEvents(final Teak.AttributedLaunchData attributedLaunchData) {
         try {
             if (attributedLaunchData.rewardId != null) {
-                final Future<TeakNotification.Reward> rewardFuture = TeakNotification.Reward.rewardFromRewardId(attributedLaunchData.rewardId);
-
-                if (rewardFuture != null) {
-                    Session.this.executionQueue.execute(() -> {
-                        try {
-                            final TeakNotification.Reward reward = rewardFuture.get();
-                            Session.whenUserIdIsReadyPost(new Teak.RewardClaimEvent(attributedLaunchData, reward));
-                        } catch (Exception e) {
-                            Teak.log.exception(e);
-                        }
-                    });
-                }
+                // Not a Future to wait on: offline, the claim takes as long as its retries, and a wait
+                // here would hold up everything else on the session's queue
+                TeakNotification.Reward.claim(attributedLaunchData.rewardId,
+                    reward -> Session.whenUserIdIsReadyPost(new Teak.RewardClaimEvent(attributedLaunchData, reward)));
             }
         } catch (Exception e) {
             Teak.log.exception(e);
