@@ -85,8 +85,7 @@ public class RequestRetryTest extends TeakHttpUnitTest {
         useEndpoints("{}");
         final String path = "/test/default_retry";
         stubFor(post(urlEqualTo(path)).inScenario("retry").whenScenarioStateIs(Scenario.STARTED).willReturn(aResponse().withStatus(200).withBody("{}").withFixedDelay(READ_TIMEOUT_MS * 2)).willSetStateTo("timed out"));
-        stubFor(post(urlEqualTo(path)).inScenario("retry").whenScenarioStateIs("timed out").willReturn(aResponse().withStatus(500).withBody("{}")).willSetStateTo("failed"));
-        stubFor(post(urlEqualTo(path)).inScenario("retry").whenScenarioStateIs("failed").willReturn(aResponse().withStatus(200).withBody("{}")));
+        stubFor(post(urlEqualTo(path)).inScenario("retry").whenScenarioStateIs("timed out").willReturn(aResponse().withStatus(500).withBody("{}")));
 
         final Recorder recorder = new Recorder();
         Request.submit(null, "POST", path, new HashMap<>(), Session.NullSession, recorder);
