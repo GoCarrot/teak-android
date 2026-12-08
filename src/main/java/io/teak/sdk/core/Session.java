@@ -134,7 +134,6 @@ public class Session {
     // State Independent
     private LaunchDataSource launchDataSource = null;
     private boolean launchAttributionProcessed = false;
-    private boolean userIdentificationSent = false;
     // users.json sends are numbered, so a retried one can't undo what a newer one was told
     private int identifySent = 0;
     private int identifyAnswered = 0;
@@ -419,10 +418,10 @@ public class Session {
                     return;
                 }
 
-                if (Session.this.userIdentificationSent) {
+                if (Session.this.identifySent > 0) {
                     payload.put("do_not_track_event", Boolean.TRUE);
                 }
-                Session.this.userIdentificationSent = true;
+                final int identify = ++Session.this.identifySent;
 
                 if (Session.this.email != null) {
                     payload.put("email", Session.this.email);
@@ -502,7 +501,6 @@ public class Session {
 
                 Teak.log.i("session.identify_user", mm.h("userId", Session.this.userId, "timezone", tzOffset, "locale", locale, "session_id", Session.this.sessionId));
 
-                final int identify = ++Session.this.identifySent;
                 Request.submit("/games/" + teakConfiguration.appConfiguration.appId + "/users.json", payload, Session.this, new Request.EarlyFailureCallback() {
                     // Set by the first failure, so any answer after it comes from a retry
                     private boolean failed = false;
