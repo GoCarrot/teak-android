@@ -1,2 +1,2 @@
 enhancement:
-  - "A request that gets no reply (a timeout, a dropped connection) or a server error is now retried after about 2, 10 and 30 seconds. A call that reports a result reports the failure after the last retry."
+  - "A request that gets no reply (a timeout, a dropped connection) or a server error is now retried after about 2, 10 and 30 seconds. Apart from fetching settings and identifying the user, anything that reports a result reports the failure after the last retry."

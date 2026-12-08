@@ -185,32 +185,45 @@ public class RemoteConfiguration {
                 final String locale = Locale.getDefault().toString();
                 payload.put("locale", locale);
 
-                Request.submit("gocarrot.com", "/games/" + teakConfiguration.appConfiguration.appId + "/settings.json", payload, Session.NullSession,
-                    (responseCode, responseBody) -> {
-                        try {
-                            if (responseBody == null || responseBody.trim().isEmpty()) {
-                                return;
-                            }
-                            JSONObject response;
-                            try {
-                                response = new JSONObject(responseBody);
-                            } catch (JSONException e) {
-                                Teak.log.e("request.response.non_json", "Non-JSON response from settings.json: " + e.getMessage());
-                                return;
-                            }
-
-                            final RemoteConfiguration configuration = fromSettings(teakConfiguration.appConfiguration, response);
-
-                            Teak.log.i("configuration.remote", configuration.toHash());
-                            TeakEvent.postEvent(new RemoteConfigurationEvent(configuration));
-                        } catch (Exception e) {
-                            Teak.log.exception(e);
-                        }
-                    });
+                Request.submit("gocarrot.com", "/games/" + teakConfiguration.appConfiguration.appId + "/settings.json", payload, Session.NullSession, settingsCallback(teakConfiguration.appConfiguration));
             } else if (event.eventType.equals(RemoteConfigurationEvent.Type)) {
                 RemoteConfiguration.activeRemoteConfiguration = ((RemoteConfigurationEvent) event).remoteConfiguration;
             }
         });
+    }
+
+    // A launch doesn't wait out the retries: the first failure applies the defaults, and a retry that
+    // gets the settings applies those over them
+    private static Request.EarlyFailureCallback settingsCallback(@NonNull final AppConfiguration appConfiguration) {
+        return new Request.EarlyFailureCallback() {
+            @Override
+            public void onRequestCompleted(int responseCode, String responseBody) {
+                try {
+                    if (responseBody == null || responseBody.trim().isEmpty()) {
+                        return;
+                    }
+                    JSONObject response;
+                    try {
+                        response = new JSONObject(responseBody);
+                    } catch (JSONException e) {
+                        Teak.log.e("request.response.non_json", "Non-JSON response from settings.json: " + e.getMessage());
+                        return;
+                    }
+
+                    final RemoteConfiguration configuration = fromSettings(appConfiguration, response);
+
+                    Teak.log.i("configuration.remote", configuration.toHash());
+                    TeakEvent.postEvent(new RemoteConfigurationEvent(configuration));
+                } catch (Exception e) {
+                    Teak.log.exception(e);
+                }
+            }
+
+            @Override
+            public void onRetriesExhausted() {
+                // The defaults are already in place
+            }
+        };
     }
 
     public static RemoteConfiguration fromSettings(@NonNull AppConfiguration appConfiguration, @NonNull JSONObject response) {

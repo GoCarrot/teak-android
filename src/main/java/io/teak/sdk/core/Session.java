@@ -22,7 +22,6 @@ import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -134,7 +133,13 @@ public class Session {
     // State Independent
     private LaunchDataSource launchDataSource = null;
     private boolean launchAttributionProcessed = false;
-    private boolean userIdentificationSent = false;
+    // What the launch was dispatched as, and whether a deep link has been acted on. Only touched on
+    // executionQueue.
+    private Teak.LaunchData dispatchedLaunchData = null;
+    private boolean launchDeepLinkRouted = false;
+    // users.json sends are numbered, so a retried one can't undo what a newer one was told
+    private int identifySent = 0;
+    private int identifyAnswered = 0;
 
     // For cases where setUserId() is called before a Session has been created
     private static String pendingUserId;
@@ -416,10 +421,10 @@ public class Session {
                     return;
                 }
 
-                if (Session.this.userIdentificationSent) {
+                if (Session.this.identifySent > 0) {
                     payload.put("do_not_track_event", Boolean.TRUE);
                 }
-                Session.this.userIdentificationSent = true;
+                final int identify = ++Session.this.identifySent;
 
                 if (Session.this.email != null) {
                     payload.put("email", Session.this.email);
@@ -499,41 +504,71 @@ public class Session {
 
                 Teak.log.i("session.identify_user", mm.h("userId", Session.this.userId, "timezone", tzOffset, "locale", locale, "session_id", Session.this.sessionId));
 
-                Request.submit("/games/" + teakConfiguration.appConfiguration.appId + "/users.json", payload, Session.this,
-                    (responseCode, responseBody) -> {
+                Request.submit("/games/" + teakConfiguration.appConfiguration.appId + "/users.json", payload, Session.this, new Request.EarlyFailureCallback() {
+                    // Set by the first failure, so any answer after it comes from a retry
+                    private boolean failed = false;
+
+                    @Override
+                    public void onRequestCompleted(int responseCode, String responseBody) {
                         // The user events posted below take currentSessionLock, so it's taken first
                         Session.currentSessionLock.lock();
                         Session.this.stateLock.lock();
                         try {
                             JSONObject response = Helpers.fromResponseBody(responseBody, "users.json");
+                            final boolean isFailure = responseCode >= 500;
+                            final boolean isRetried = this.failed;
+                            this.failed = isFailure;
+
+                            // The player has logged out or switched since this was sent
+                            if (isRetried && Session.this.state == State.Expired) return;
+
+                            // Assign deep link to launch, if it is provided. Ahead of the superseded check, since
+                            // a newer identify is an update, which the server gives no deep link.
+                            if (!response.isNull("deep_link")) {
+                                try {
+                                    final String updatedDeepLink = response.getString("deep_link");
+                                    final Uri launchLink = payload.containsKey("launch_link") ? Uri.parse((String) payload.get("launch_link")) : null;
+                                    final LaunchDataSource updated = LaunchDataSource.sourceWithUpdatedDeepLink(launchData, Uri.parse(updatedDeepLink), launchLink);
+                                    // A retry can answer after the first failure has dispatched the launch
+                                    if (isRetried && Session.this.launchAttributionProcessed) {
+                                        Session.this.executionQueue.execute(() -> Session.this.dispatchLateDeepLink(updated, updatedDeepLink));
+                                    } else {
+                                        Session.this.launchDataSource = updated;
+                                    }
+                                    Teak.log.i("deep_link.processed", updatedDeepLink);
+                                } catch (Exception e) {
+                                    Teak.log.exception(e);
+                                }
+                            }
+
+                            if (isRetried && identify < Session.this.identifyAnswered) {
+                                if (Session.this.serverSessionId == null && response.has("session_id")) {
+                                    Session.this.serverSessionId = response.get("session_id").toString();
+                                }
+                                return;
+                            }
+                            if (!isFailure) {
+                                Session.this.identifyAnswered = Math.max(identify, Session.this.identifyAnswered);
+                            }
 
                             // TODO: Grab 'id' and 'game_id' from response and store for Parsnip
 
-                            // Enable verbose logging if flagged
-                            boolean logLocal = response.optBoolean("verbose_logging");
-                            boolean logRemote = response.optBoolean("log_remote");
-                            teakConfiguration.debugConfiguration.setLogPreferences(logLocal, logRemote);
+                            // A failure says nothing about these
+                            if (!isFailure) {
+                                // Enable verbose logging if flagged
+                                boolean logLocal = response.optBoolean("verbose_logging");
+                                boolean logRemote = response.optBoolean("log_remote");
+                                teakConfiguration.debugConfiguration.setLogPreferences(logLocal, logRemote);
 
-                            // Server requesting new push key.
-                            if (response.optBoolean("reset_push_key", false)) {
-                                teakConfiguration.deviceConfiguration.requestNewPushToken();
+                                // Server requesting new push key.
+                                if (response.optBoolean("reset_push_key", false)) {
+                                    teakConfiguration.deviceConfiguration.requestNewPushToken();
+                                }
                             }
 
                             // Assign country code from server if it sends it
                             if (!response.isNull("country_code")) {
                                 Session.this.countryCode = response.getString("country_code");
-                            }
-
-                            // Assign deep link to launch, if it is provided
-                            if (!response.isNull("deep_link")) {
-                                try {
-                                    final String updatedDeepLink = response.getString("deep_link");
-                                    final Uri launchLink = payload.containsKey("launch_link") ? Uri.parse((String) payload.get("launch_link")) : null;
-                                    Session.this.launchDataSource = LaunchDataSource.sourceWithUpdatedDeepLink(launchData, Uri.parse(updatedDeepLink), launchLink);
-                                    Teak.log.i("deep_link.processed", updatedDeepLink);
-                                } catch (Exception e) {
-                                    Teak.log.exception(e);
-                                }
                             }
 
                             // Grab user profile
@@ -545,19 +580,22 @@ public class Session {
                                 }
                             }
 
-                            // A late reply for a session that's been replaced mustn't take the next player's writes
-                            if (Session.this.state != State.Expired) {
+                            // A failure leaves property writes held, since a retry may bring the profile.
+                            // A late reply for a session that's been replaced mustn't take the next player's writes.
+                            if (!isFailure && Session.this.state != State.Expired) {
                                 UserProfile.activate(Session.this.userProfile);
                             }
 
-                            // Grab additional data
-                            Session.this.additionalData = response.optJSONObject("additional_data");
-                            if (Session.this.additionalData != null) {
-                                Teak.log.i("additional_data.received", Session.this.additionalData.toString());
+                            // Grab additional data. A failure says nothing about it.
+                            if (!isFailure) {
+                                Session.this.additionalData = response.optJSONObject("additional_data");
+                                if (Session.this.additionalData != null) {
+                                    Teak.log.i("additional_data.received", Session.this.additionalData.toString());
 
-                                @SuppressWarnings("deprecation")
-                                final Teak.AdditionalDataEvent event = new Teak.AdditionalDataEvent(Session.this.additionalData);
-                                whenUserIdIsReadyPost(event);
+                                    @SuppressWarnings("deprecation")
+                                    final Teak.AdditionalDataEvent event = new Teak.AdditionalDataEvent(Session.this.additionalData);
+                                    whenUserIdIsReadyPost(event);
+                                }
                             }
 
                             // Opt out state
@@ -590,7 +628,21 @@ public class Session {
                             Session.this.stateLock.unlock();
                             Session.currentSessionLock.unlock();
                         }
-                    });
+                    }
+
+                    @Override
+                    public void onRetriesExhausted() {
+                        Session.this.stateLock.lock();
+                        try {
+                            // A newer identify may still bring a profile
+                            if (identify == Session.this.identifySent && Session.this.state != State.Expired) {
+                                UserProfile.activate(Session.this.userProfile);
+                            }
+                        } finally {
+                            Session.this.stateLock.unlock();
+                        }
+                    }
+                });
             } finally {
                 Session.this.stateLock.unlock();
             }
@@ -663,24 +715,15 @@ public class Session {
                 // Resolve attribution Future
                 final Teak.LaunchData launchData = Session.this.launchDataSource.get(15, TimeUnit.SECONDS);
 
+                Session.this.dispatchedLaunchData = launchData;
+
                 // LaunchData should never be null, but in case it is...
                 if (launchData == null) {
                     Session.whenUserIdIsReadyPost(new Teak.PostLaunchSummaryEvent(Teak.LaunchData.Unattributed));
                     return;
                 }
 
-                if (launchData instanceof Teak.AttributedLaunchData) {
-                    final Teak.AttributedLaunchData attributedLaunchData = (Teak.AttributedLaunchData) launchData;
-
-                    // Process any rewards
-                    Session.this.checkLaunchDataForRewardAndPostEvents(attributedLaunchData);
-
-                    // Process any notifications
-                    Session.this.checkLaunchDataForNotificationAndPostEvents(attributedLaunchData);
-                }
-
-                // Process deep links even if this isn't attributed
-                Session.this.checkLaunchDataForDeepLinkAndPostEvents(launchData);
+                Session.this.dispatchLaunchData(launchData);
 
                 // Send PostLaunchSummary
                 Session.whenUserIdIsReadyPost(new Teak.PostLaunchSummaryEvent(launchData));
@@ -688,6 +731,41 @@ public class Session {
                 Teak.log.exception(e);
             }
         });
+    }
+
+    private void dispatchLaunchData(@NonNull final Teak.LaunchData launchData) {
+        if (launchData instanceof Teak.AttributedLaunchData) {
+            final Teak.AttributedLaunchData attributedLaunchData = (Teak.AttributedLaunchData) launchData;
+
+            // Process any rewards
+            checkLaunchDataForRewardAndPostEvents(attributedLaunchData);
+
+            // Process any notifications
+            checkLaunchDataForNotificationAndPostEvents(attributedLaunchData);
+        }
+
+        // Process deep links even if this isn't attributed
+        checkLaunchDataForDeepLinkAndPostEvents(launchData);
+    }
+
+    // The server's deep link, from a retried identify, for a launch that has already been dispatched
+    private void dispatchLateDeepLink(@NonNull final LaunchDataSource updated, @NonNull final String deepLink) {
+        if (!isCurrentSession()) return;
+
+        try {
+            final Teak.LaunchData launchData = updated.get(5, TimeUnit.SECONDS);
+            if (this.launchDeepLinkRouted) {
+                // Routing twice can claim a reward twice
+                Teak.log.i("deep_link.dropped_late", deepLink);
+            } else if (!(this.dispatchedLaunchData instanceof Teak.AttributedLaunchData) && launchData instanceof Teak.AttributedLaunchData) {
+                // The link couldn't be resolved at launch, so nothing has claimed its reward
+                dispatchLaunchData(launchData);
+            } else {
+                routeDeepLink(launchData);
+            }
+        } catch (Exception e) {
+            Teak.log.exception(e);
+        }
     }
 
     // This is separate so it can be removed/added independently
@@ -1050,15 +1128,23 @@ public class Session {
 
     private void checkLaunchDataForDeepLinkAndPostEvents(final Teak.LaunchData launchData) {
         try {
+            // If this was a RewardLink send the appropriate event
+            if (launchData instanceof Teak.RewardlinkLaunchData) {
+                Session.whenUserIdIsReadyPost(new Teak.LaunchFromLinkEvent((Teak.RewardlinkLaunchData) launchData));
+            }
+
+            routeDeepLink(launchData);
+        } catch (Exception e) {
+            Teak.log.exception(e);
+        }
+    }
+
+    private void routeDeepLink(final Teak.LaunchData launchData) {
+        try {
             final TeakConfiguration teakConfiguration = TeakConfiguration.get();
             if (launchData instanceof Teak.AttributedLaunchData) {
                 // This is an attributed launch, it came from a Teak source
                 final Teak.AttributedLaunchData attributedLaunchData = (Teak.AttributedLaunchData) launchData;
-
-                // If this was a RewardLink send the appropriate event
-                if (attributedLaunchData instanceof Teak.RewardlinkLaunchData) {
-                    Session.whenUserIdIsReadyPost(new Teak.LaunchFromLinkEvent((Teak.RewardlinkLaunchData) attributedLaunchData));
-                }
 
                 // If TeakLinks will not handle the deep link, then it's an external deep link and
                 // so we should launch an intent with it
@@ -1072,19 +1158,20 @@ public class Session {
                     uriIntent.putExtra("teakSessionProcessed", true);
                     try {
                         teakConfiguration.appConfiguration.applicationContext.startActivity(uriIntent);
+                        this.launchDeepLinkRouted = true;
                     } catch (android.content.ActivityNotFoundException e) {
                         // Ignored.
                     }
                 } else {
                     // Otherwise, handle the deep link
-                    DeepLink.processUri(attributedLaunchData.deepLink);
+                    this.launchDeepLinkRouted |= DeepLink.processUri(attributedLaunchData.deepLink);
                 }
             } else {
                 // If this is not an attributed launch, then we should check to see if TeakLinks can
                 // do anything with the **launchLink**, because a customer may still want to use the
                 // TeakLink system outside of the context of a Teak Reward Link, and that should still
                 // function properly.
-                DeepLink.processUri(launchData.launchLink);
+                this.launchDeepLinkRouted |= DeepLink.processUri(launchData.launchLink);
             }
         } catch (Exception e) {
             Teak.log.exception(e);
@@ -1094,18 +1181,10 @@ public class Session {
     private void checkLaunchDataForRewardAndPostEvents(final Teak.AttributedLaunchData attributedLaunchData) {
         try {
             if (attributedLaunchData.rewardId != null) {
-                final Future<TeakNotification.Reward> rewardFuture = TeakNotification.Reward.rewardFromRewardId(attributedLaunchData.rewardId);
-
-                if (rewardFuture != null) {
-                    Session.this.executionQueue.execute(() -> {
-                        try {
-                            final TeakNotification.Reward reward = rewardFuture.get();
-                            Session.whenUserIdIsReadyPost(new Teak.RewardClaimEvent(attributedLaunchData, reward));
-                        } catch (Exception e) {
-                            Teak.log.exception(e);
-                        }
-                    });
-                }
+                // Not a Future to wait on: offline, the claim takes as long as its retries, and a wait
+                // here would hold up everything else on the session's queue
+                TeakNotification.Reward.claim(attributedLaunchData.rewardId,
+                    reward -> Session.whenUserIdIsReadyPost(new Teak.RewardClaimEvent(attributedLaunchData, reward)));
             }
         } catch (Exception e) {
             Teak.log.exception(e);

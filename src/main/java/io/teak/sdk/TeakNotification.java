@@ -260,17 +260,27 @@ public class TeakNotification implements Unobfuscable {
         public static Future<Reward> rewardFromRewardId(final String teakRewardId) {
             Teak.log.trace("TeakNotification.Reward.rewardFromRewardId", "teakRewardId", teakRewardId);
 
+            final CallbackFuture<Reward> ret = new CallbackFuture<>();
+            return claim(teakRewardId, ret::complete) ? ret : null;
+        }
+
+        /// @cond hide_from_doxygen
+        public interface ClaimCallback {
+            void onReward(Reward reward);
+        }
+
+        // For internal use. Claims the reward and hands it to the callback once the claim is answered,
+        // so nothing has to wait for it. Returns false if there is nothing to claim.
+        public static boolean claim(final String teakRewardId, final ClaimCallback callback) {
             if (Teak.Instance == null || !Teak.Instance.isEnabled()) {
                 Teak.log.e("reward", "Teak is disabled, ignoring rewardFromRewardId().");
-                return null;
+                return false;
             }
 
             if (teakRewardId == null || teakRewardId.isEmpty()) {
                 Teak.log.e("reward", "teakRewardId cannot be null or empty");
-                return null;
+                return false;
             }
-
-            final CallbackFuture<Reward> ret = new CallbackFuture<>();
 
             Session.whenUserIdIsReadyRun(session -> {
                 Teak.log.i("reward.claim.request", mm.h("teakRewardId", teakRewardId));
@@ -282,15 +292,16 @@ public class TeakNotification implements Unobfuscable {
                     payload.put("clicking_user_id", session.userId());
 
                     Request.submit("rewards.gocarrot.com", "/" + teakRewardId + "/clicks", payload, session,
-                        (responseCode, responseBody) -> ret.complete(rewardFromClaimResponse(teakRewardId, responseBody)));
+                        (responseCode, responseBody) -> callback.onReward(rewardFromClaimResponse(teakRewardId, responseBody)));
                 } catch (Exception e) {
                     Teak.log.exception(e);
-                    ret.complete(unknownReward(teakRewardId));
+                    callback.onReward(unknownReward(teakRewardId));
                 }
             });
 
-            return ret;
+            return true;
         }
+        /// @endcond
     }
 
     /**
