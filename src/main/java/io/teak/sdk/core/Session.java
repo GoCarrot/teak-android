@@ -516,6 +516,12 @@ public class Session {
                             final boolean isRetried = this.failed;
                             this.failed = isFailure;
 
+                            // The launch has been routed by the time a retry answers, and routing it
+                            // again can claim a reward twice
+                            if (isRetried && !response.isNull("deep_link")) {
+                                Teak.log.i("deep_link.dropped_late", response.get("deep_link").toString());
+                            }
+
                             // The player has logged out or switched since this was sent
                             if (isRetried && Session.this.state == State.Expired) return;
 
@@ -531,14 +537,17 @@ public class Session {
 
                             // TODO: Grab 'id' and 'game_id' from response and store for Parsnip
 
-                            // Enable verbose logging if flagged
-                            boolean logLocal = response.optBoolean("verbose_logging");
-                            boolean logRemote = response.optBoolean("log_remote");
-                            teakConfiguration.debugConfiguration.setLogPreferences(logLocal, logRemote);
+                            // A failure says nothing about these
+                            if (!isFailure) {
+                                // Enable verbose logging if flagged
+                                boolean logLocal = response.optBoolean("verbose_logging");
+                                boolean logRemote = response.optBoolean("log_remote");
+                                teakConfiguration.debugConfiguration.setLogPreferences(logLocal, logRemote);
 
-                            // Server requesting new push key.
-                            if (response.optBoolean("reset_push_key", false)) {
-                                teakConfiguration.deviceConfiguration.requestNewPushToken();
+                                // Server requesting new push key.
+                                if (response.optBoolean("reset_push_key", false)) {
+                                    teakConfiguration.deviceConfiguration.requestNewPushToken();
+                                }
                             }
 
                             // Assign country code from server if it sends it
@@ -546,8 +555,7 @@ public class Session {
                                 Session.this.countryCode = response.getString("country_code");
                             }
 
-                            // Assign deep link to launch, if it is provided. The launch has been routed by the
-                            // time a retry answers, and routing it again can claim a reward twice.
+                            // Assign deep link to launch, if it is provided
                             if (!isRetried && !response.isNull("deep_link")) {
                                 try {
                                     final String updatedDeepLink = response.getString("deep_link");

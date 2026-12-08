@@ -28,6 +28,7 @@ import io.teak.sdk.TeakConfiguration;
 import io.teak.sdk.TeakEvent;
 import io.teak.sdk.TeakInstance;
 import io.teak.sdk.configuration.AppConfiguration;
+import io.teak.sdk.configuration.DebugConfiguration;
 import io.teak.sdk.configuration.RemoteConfiguration;
 import io.teak.sdk.core.LaunchDataSource;
 import io.teak.sdk.core.Session;
@@ -166,7 +167,7 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
     }
 
     @Test
-    public void failedReidentifyKeepsTheAdditionalData() throws Exception {
+    public void failedReidentifyKeepsWhatTheServerSaid() throws Exception {
         useRetries();
         stubFor(post(urlEqualTo(USERS_PATH)).willReturn(aResponse().withStatus(503).withBody("{}")));
         final Session session = newSession();
@@ -174,12 +175,15 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         set(Session.class, "additionalData", session, new JSONObject("{\"k\":\"v\"}"));
         set(Session.class, "state", session, Session.State.UserIdentified);
         set(Session.class, "currentSession", null, session);
+        final DebugConfiguration debugConfiguration = TeakConfiguration.get().debugConfiguration;
+        debugConfiguration.setLogPreferences(false, true);
 
         identify(session);
         await("users.json", () -> userSends().size() == 1);
         drainRequests();
 
         assertEquals("v", ((JSONObject) get(Session.class, "additionalData", session)).getString("k"));
+        assertEquals(true, get(DebugConfiguration.class, "logRemote", debugConfiguration));
     }
 
     // A push token or advertising id arriving during the retries identifies again right away
