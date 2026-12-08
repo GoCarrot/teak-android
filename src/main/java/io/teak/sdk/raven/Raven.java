@@ -274,7 +274,12 @@ public class Raven implements Thread.UncaughtExceptionHandler {
 
         exception.put("type", throwable.getClass().getSimpleName());
         exception.put("value", throwable.getMessage());
-        exception.put("module", throwable.getClass().getPackage().getName());
+        // Not getPackage(): it's null for a class R8 has moved into the default package.
+        final String className = throwable.getClass().getName();
+        final int packageEnd = className.lastIndexOf('.');
+        if (packageEnd > 0) {
+            exception.put("module", className.substring(0, packageEnd));
+        }
 
         HashMap<String, Object> stacktrace = new HashMap<>();
         ArrayList<Object> stackFrames = new ArrayList<>();
