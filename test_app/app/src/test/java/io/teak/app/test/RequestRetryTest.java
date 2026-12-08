@@ -34,10 +34,10 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
 /**
- * The retry ladder a request gets when the server's settings name none, and how settings change it.
+ * The retries a request gets when the server's settings name none, and how settings change them.
  */
 public class RequestRetryTest extends TeakHttpUnitTest {
-    private static final float[] DEFAULT_TIMES = {2.0f, 10.0f, 30.0f};
+    private static final float[] DEFAULT_TIMES = {2.0f};
     private static final float[] NO_RETRIES = {};
     private static final int READ_TIMEOUT_MS = 1000;
 
@@ -80,38 +80,25 @@ public class RequestRetryTest extends TeakHttpUnitTest {
         }
     }
 
-    // Takes about 15s, since it waits out the first two rungs of the real ladder
     @Test
-    public void noReplyAndServerErrorClimbTheDefaultLadder() throws Exception {
+    public void noReplyIsRetriedOnceByDefault() throws Exception {
         useEndpoints("{}");
-        final String path = "/test/default_ladder";
-        stubFor(post(urlEqualTo(path)).inScenario("ladder")
-                    .whenScenarioStateIs(Scenario.STARTED)
-                    .willReturn(aResponse().withStatus(200).withBody("{}").withFixedDelay(READ_TIMEOUT_MS * 2))
-                    .willSetStateTo("timed out"));
-        stubFor(post(urlEqualTo(path)).inScenario("ladder")
-                    .whenScenarioStateIs("timed out")
-                    .willReturn(aResponse().withStatus(500).withBody("{}"))
-                    .willSetStateTo("failed"));
-        stubFor(post(urlEqualTo(path)).inScenario("ladder")
-                    .whenScenarioStateIs("failed")
-                    .willReturn(aResponse().withStatus(200).withBody("{}")));
+        final String path = "/test/default_retry";
+        stubFor(post(urlEqualTo(path)).inScenario("retry").whenScenarioStateIs(Scenario.STARTED).willReturn(aResponse().withStatus(200).withBody("{}").withFixedDelay(READ_TIMEOUT_MS * 2)).willSetStateTo("timed out"));
+        stubFor(post(urlEqualTo(path)).inScenario("retry").whenScenarioStateIs("timed out").willReturn(aResponse().withStatus(500).withBody("{}")));
 
         final Recorder recorder = new Recorder();
         Request.submit(null, "POST", path, new HashMap<>(), Session.NullSession, recorder);
         assertTrue("callback never ran", recorder.latch.await(30, TimeUnit.SECONDS));
-        assertEquals(200, recorder.code.get());
+        // The retry's own failure is what's reported
+        assertEquals(500, recorder.code.get());
 
         final List<LoggedRequest> sends = findAll(postRequestedFor(urlEqualTo(path)));
-        assertEquals(3, sends.size());
+        assertEquals(2, sends.size());
 
-        // 2s ± 2s after the read timeout gives up, then 10s ± 2s after the 500
+        // 2s ± 2s after the read timeout gives up
         assertGap(sends.get(0), sends.get(1), READ_TIMEOUT_MS, READ_TIMEOUT_MS + 4000);
-        assertGap(sends.get(1), sends.get(2), 8000, 12000);
-
-        final String requestId = requestId(sends.get(0));
-        assertEquals(requestId, requestId(sends.get(1)));
-        assertEquals(requestId, requestId(sends.get(2)));
+        assertEquals(requestId(sends.get(0)), requestId(sends.get(1)));
     }
 
     private static void assertGap(LoggedRequest first, LoggedRequest second, long atLeastMs, long atMostMs) {

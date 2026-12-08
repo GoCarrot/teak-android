@@ -57,11 +57,11 @@ public class Request implements Runnable {
         float[] times;
         int retryIndex;
 
-        // The ladder for an endpoint the server's settings don't give one. Settings can turn
-        // retries off for an endpoint with an empty `times`.
+        // The retries for an endpoint the server's settings don't give any. Settings can turn
+        // them off for an endpoint with an empty `times`.
         RetryConfiguration() {
             this.jitter = 2.0f;
-            this.times = new float[] {2.0f, 10.0f, 30.0f};
+            this.times = new float[] {2.0f};
             this.retryIndex = 0;
         }
     }
