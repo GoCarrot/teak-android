@@ -248,11 +248,14 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
 
         final CountDownLatch laterCall = new CountDownLatch(1);
         Session.whenUserIdIsReadyRun(s -> laterCall.countDown());
-        assertTrue("The session queue waited for the claim", laterCall.await(2, TimeUnit.SECONDS));
+        final boolean ran = laterCall.await(2, TimeUnit.SECONDS);
 
-        // Out of UserIdentified, an event is queued where it can be seen
+        // Out of UserIdentified, an event is queued where it can be seen. Released before asserting, so
+        // a failure doesn't leave the request queue held for the tests after this one.
         set(Session.class, "state", session, Session.State.Expiring);
         claimAnswered.countDown();
+
+        assertTrue("The session queue waited for the claim", ran);
         await("reward event", () -> queued(Teak.RewardClaimEvent.class));
     }
 
