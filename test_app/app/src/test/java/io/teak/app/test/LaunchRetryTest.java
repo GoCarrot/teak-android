@@ -256,6 +256,25 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         assertEquals(Arrays.asList("599 {}", "exhausted"), outcomes());
     }
 
+    @Test
+    public void callbackThatThrowsOnTheFirstFailureStillGetsItsResend() throws Exception {
+        useRetries(1);
+        stubFor(post(urlEqualTo(SETTINGS_PATH)).willReturn(aResponse().withStatus(503).withBody("{}")));
+
+        Request.submit(null, "POST", SETTINGS_PATH, new HashMap<>(), Session.NullSession, new Request.EarlyFailureCallback() {
+            @Override
+            public void onRequestCompleted(int responseCode, String responseBody) {
+                throw new IllegalStateException("from the callback");
+            }
+
+            @Override
+            public void onRetriesExhausted() {
+            }
+        });
+
+        await("resend", () -> findAll(postRequestedFor(urlEqualTo(SETTINGS_PATH))).size() == 2);
+    }
+
     // Everything an early failure callback hears about one send
     private static List<String> outcomes() throws Exception {
         final List<String> heard = new CopyOnWriteArrayList<>();

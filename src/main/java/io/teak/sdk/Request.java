@@ -650,11 +650,17 @@ public class Request implements Runnable {
             this.retry.retryIndex++;
             Teak.log.i("request.retry", retryLogData(responseCode));
 
-            scheduleRetry((long) (delay * 1000.0f));
-
+            // Reported before the retry is scheduled, so the retry's answer can't get there first
             if (this.retry.retryIndex == 1 && this.callback instanceof EarlyFailureCallback) {
-                reportErrorResponse();
+                try {
+                    reportErrorResponse();
+                } catch (Exception e) {
+                    // The retry still has to go out
+                    Teak.log.exception(e);
+                }
             }
+
+            scheduleRetry((long) (delay * 1000.0f));
         } else {
             this.completed = true;
             if (responseCode >= 500) {
