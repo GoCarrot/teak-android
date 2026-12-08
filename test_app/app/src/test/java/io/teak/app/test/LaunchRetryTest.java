@@ -122,6 +122,23 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
     }
 
     @Test
+    public void identifyRunningOutLeavesTheHeldWritesForANewerOne() throws Exception {
+        stubFor(post(urlEqualTo(USERS_PATH)).willReturn(aResponse().withStatus(503).withBody("{}")));
+        stubFor(post(urlEqualTo(USERS_PATH)).atPriority(1).withRequestBody(containing("do_not_track_event")).inScenario("newer").whenScenarioStateIs(Scenario.STARTED).willReturn(aResponse().withStatus(503).withBody("{}")).willSetStateTo("up"));
+        stubFor(post(urlEqualTo(USERS_PATH)).atPriority(1).withRequestBody(containing("do_not_track_event")).inScenario("newer").whenScenarioStateIs("up").willReturn(aResponse().withStatus(200).withBody("{\"user_profile\":" + PROFILE_JSON + "}")));
+        stubFor(post(urlEqualTo("/me/profile")).willReturn(aResponse().withStatus(200).withBody("{}")));
+        final Session session = identifyingSession();
+        await("first failure", () -> state(session) == Session.State.UserIdentified);
+        Teak.setStringAttribute("tier", "gold");
+        // The newer identify's resend has to come after the older one gives up
+        Thread.sleep(1000);
+        identify(session);
+
+        await("both resends", () -> userSends().size() == 4);
+        await("the held write", () -> !findAll(postRequestedFor(urlEqualTo("/me/profile")).withRequestBody(containing("gold"))).isEmpty());
+    }
+
+    @Test
     public void failedReidentifyKeepsTheAdditionalData() throws Exception {
         useRetries();
         stubFor(post(urlEqualTo(USERS_PATH)).willReturn(aResponse().withStatus(503).withBody("{}")));
