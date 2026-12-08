@@ -338,13 +338,19 @@ public class NotificationBuilder {
      * regardless of app state, so foregrounded receipts are reported there too.
      */
     public static boolean canDisplayNotification(@NonNull Context context, @NonNull TeakNotification teakNotification) {
+        return canDisplayOnChannel(context, NotificationBuilder.channelIdForOptOutId(context, teakNotification.teakOptOutCategory));
+    }
+
+    /**
+     * Determine whether the OS would display a notification posted to this channel.
+     */
+    public static boolean canDisplayOnChannel(@NonNull Context context, String channelId) {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
             return false;
         }
 
         final NotificationManager notificationManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && notificationManager != null) {
-            final String channelId = NotificationBuilder.channelIdForOptOutId(context, teakNotification.teakOptOutCategory);
             final NotificationChannel channel = notificationManager.getNotificationChannel(channelId);
 
             // A channel that does not exist yet is created when the notification is displayed, so treat

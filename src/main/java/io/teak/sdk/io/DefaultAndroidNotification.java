@@ -14,6 +14,7 @@ import org.greenrobot.eventbus.Subscribe;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.Objects;
 import java.util.Arrays;
 
@@ -40,9 +41,12 @@ public class DefaultAndroidNotification implements IAndroidNotification {
     private static class AnimationEntry {
         final Notification notification;
         final Bundle bundle;
+        // A re-post moves the notification to the quiet channel, so keep the one it was built for
+        final String channelId;
 
         AnimationEntry(Notification notification, TeakNotification teakNotification) {
             this.notification = notification;
+            this.channelId = NotificationCompat.getChannelId(notification);
             this.bundle = teakNotification.bundle;
             this.bundle.putInt("platformId", teakNotification.platformId);
         }
@@ -97,6 +101,14 @@ public class DefaultAndroidNotification implements IAndroidNotification {
         } catch (Exception e) {
             Teak.log.exception(e, false);
         }
+    }
+
+    private static boolean isBlocked(@NonNull final Context context, @NonNull final AnimationEntry entry) {
+        if (NotificationBuilder.canDisplayOnChannel(context, entry.channelId)) return false;
+
+        Teak.log.i("notification.animation.blocked",
+            Helpers.mm.h("teakNotifId", entry.bundle.getString("teakNotifId"), "platformId", entry.bundle.getInt("platformId"), "channelId", entry.channelId));
+        return true;
     }
 
     private class NotificationGroup {
@@ -242,9 +254,13 @@ public class DefaultAndroidNotification implements IAndroidNotification {
                 DefaultAndroidNotification.this.notificationManager.notify(NOTIFICATION_TAG, platformId, nativeNotification);
 
                 if (teakNotification.isAnimated) {
-                    synchronized (DefaultAndroidNotification.this.animatedNotifications) {
-                        DefaultAndroidNotification.this.animatedNotifications.add(new AnimationEntry(nativeNotification, teakNotification));
-                        DefaultAndroidNotification.this.scheduleScreenStateWork();
+                    final AnimationEntry entry = new AnimationEntry(nativeNotification, teakNotification);
+                    // The OS drops a blocked notification, so don't keep it to re-post later
+                    if (!isBlocked(context, entry)) {
+                        synchronized (DefaultAndroidNotification.this.animatedNotifications) {
+                            DefaultAndroidNotification.this.animatedNotifications.add(entry);
+                            DefaultAndroidNotification.this.scheduleScreenStateWork();
+                        }
                     }
                 }
 
@@ -319,12 +335,20 @@ public class DefaultAndroidNotification implements IAndroidNotification {
 
         this.handler.postDelayed(() -> {
             synchronized (DefaultAndroidNotification.this.animatedNotifications) {
-                for (final AnimationEntry entry : DefaultAndroidNotification.this.animatedNotifications) {
+                final Iterator<AnimationEntry> entries = DefaultAndroidNotification.this.animatedNotifications.iterator();
+                while (entries.hasNext()) {
+                    final AnimationEntry entry = entries.next();
                     try {
                         // Re-post under the same id, which is the one carried by every intent built
                         // at display, including the button intents inside the views
                         final int platformId = entry.bundle.getInt("platformId");
                         DefaultAndroidNotification.this.notificationManager.cancel(NOTIFICATION_TAG, platformId);
+
+                        // Blocked since it was displayed. Forget it, so unblocking can't bring it back
+                        if (isBlocked(event.context, entry)) {
+                            entries.remove();
+                            continue;
+                        }
 
                         class Deprecated {
                             @SuppressWarnings("deprecation")
