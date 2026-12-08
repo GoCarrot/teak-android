@@ -6,10 +6,12 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.service.notification.StatusBarNotification;
 
 import org.junit.After;
 import org.junit.Before;
@@ -48,6 +50,8 @@ public class NotificationRedisplayTest {
     private final NotificationChannel channel = mock(NotificationChannel.class);
     private final Notification notification = mock(Notification.class);
     private DefaultAndroidNotification androidNotification;
+    // What the OS currently shows, which a blocked notification never reaches
+    private final Map<Integer, StatusBarNotification> tray = new HashMap<>();
 
     @Before
     public void setUp() throws Exception {
@@ -67,6 +71,19 @@ public class NotificationRedisplayTest {
         when(notificationManager.getNotificationChannel("teak")).thenReturn(channel);
         setBlocked(false);
         when(notification.getChannelId()).thenReturn("teak");
+
+        doAnswer(invocation -> {
+            final int id = invocation.getArgument(1);
+            final StatusBarNotification posted = mock(StatusBarNotification.class);
+            when(posted.getId()).thenReturn(id);
+            when(posted.getTag()).thenReturn(TAG);
+            if (channel.getImportance() != NotificationManager.IMPORTANCE_NONE) tray.put(id, posted);
+            return null;
+        })
+            .when(notificationManager)
+            .notify(anyString(), anyInt(), any(Notification.class));
+        doAnswer(invocation -> tray.remove(invocation.<Integer>getArgument(1))).when(notificationManager).cancel(anyString(), anyInt());
+        when(notificationManager.getActiveNotifications()).thenAnswer(invocation -> tray.values().toArray(new StatusBarNotification[0]));
 
         try (MockedConstruction<Handler> ignored = mockConstruction(Handler.class, (handler, construction) -> {
             when(handler.post(any(Runnable.class))).thenAnswer(invocation -> {
@@ -166,17 +183,32 @@ public class NotificationRedisplayTest {
         assertNothingPosted();
     }
 
-    // The OS dropped it, so unblocking the channel must not bring it up for the first time
+    // Cleared by the game, or dropped by the OS at display because the channel was blocked
     @Test
-    public void channelBlockedAtDisplayIsNeverRedisplayed() {
-        setBlocked(true);
+    public void notificationThatLeftTheTrayIsNotRedisplayed() {
         displayAnimated();
-        setBlocked(false);
+        tray.clear(); // NotificationManager.cancelAll()
         clearInvocations(notificationManager);
 
         screenOff();
 
         assertNothingPosted();
+    }
+
+    // Android 6 lists only the group summary, so a missing child says nothing there
+    @Test
+    public void redisplayDoesNotAskTheTrayOnAndroidSix() throws Exception {
+        setSdkInt(Build.VERSION_CODES.M);
+        // Before Android 7, NotificationManagerCompat reads these to ask whether notifications are on
+        when(context.getApplicationContext()).thenReturn(context);
+        when(context.getApplicationInfo()).thenReturn(mock(ApplicationInfo.class));
+        final int platformId = displayAnimated();
+        tray.clear();
+        clearInvocations(notificationManager);
+
+        screenOff();
+
+        verify(notificationManager).notify(eq(TAG), eq(platformId), eq(notification));
     }
 
     @Test
