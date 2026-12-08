@@ -135,6 +135,9 @@ public class Session {
     private LaunchDataSource launchDataSource = null;
     private boolean launchAttributionProcessed = false;
     private boolean userIdentificationSent = false;
+    // users.json sends are numbered, so a retried one can't undo what a newer one was told
+    private int identifySent = 0;
+    private int identifyAnswered = 0;
 
     // For cases where setUserId() is called before a Session has been created
     private static String pendingUserId;
@@ -499,13 +502,34 @@ public class Session {
 
                 Teak.log.i("session.identify_user", mm.h("userId", Session.this.userId, "timezone", tzOffset, "locale", locale, "session_id", Session.this.sessionId));
 
-                Request.submit("/games/" + teakConfiguration.appConfiguration.appId + "/users.json", payload, Session.this,
-                    (responseCode, responseBody) -> {
+                final int identify = ++Session.this.identifySent;
+                Request.submit("/games/" + teakConfiguration.appConfiguration.appId + "/users.json", payload, Session.this, new Request.EarlyFailureCallback() {
+                    // Set by the first failure, so any answer after it comes from a retry
+                    private boolean failed = false;
+
+                    @Override
+                    public void onRequestCompleted(int responseCode, String responseBody) {
                         // The user events posted below take currentSessionLock, so it's taken first
                         Session.currentSessionLock.lock();
                         Session.this.stateLock.lock();
                         try {
                             JSONObject response = Helpers.fromResponseBody(responseBody, "users.json");
+                            final boolean isFailure = responseCode >= 500;
+                            final boolean isRetried = this.failed;
+                            this.failed = isFailure;
+
+                            // The player has logged out or switched since this was sent
+                            if (isRetried && Session.this.state == State.Expired) return;
+
+                            if (isRetried && identify < Session.this.identifyAnswered) {
+                                if (Session.this.serverSessionId == null && response.has("session_id")) {
+                                    Session.this.serverSessionId = response.get("session_id").toString();
+                                }
+                                return;
+                            }
+                            if (!isFailure) {
+                                Session.this.identifyAnswered = Math.max(identify, Session.this.identifyAnswered);
+                            }
 
                             // TODO: Grab 'id' and 'game_id' from response and store for Parsnip
 
@@ -524,8 +548,9 @@ public class Session {
                                 Session.this.countryCode = response.getString("country_code");
                             }
 
-                            // Assign deep link to launch, if it is provided
-                            if (!response.isNull("deep_link")) {
+                            // Assign deep link to launch, if it is provided. The launch has been routed by the
+                            // time a retry answers, and routing it again can claim a reward twice.
+                            if (!isRetried && !response.isNull("deep_link")) {
                                 try {
                                     final String updatedDeepLink = response.getString("deep_link");
                                     final Uri launchLink = payload.containsKey("launch_link") ? Uri.parse((String) payload.get("launch_link")) : null;
@@ -545,19 +570,22 @@ public class Session {
                                 }
                             }
 
-                            // A late reply for a session that's been replaced mustn't take the next player's writes
-                            if (Session.this.state != State.Expired) {
+                            // A failure leaves property writes held, since a retry may bring the profile.
+                            // A late reply for a session that's been replaced mustn't take the next player's writes.
+                            if (!isFailure && Session.this.state != State.Expired) {
                                 UserProfile.activate(Session.this.userProfile);
                             }
 
-                            // Grab additional data
-                            Session.this.additionalData = response.optJSONObject("additional_data");
-                            if (Session.this.additionalData != null) {
-                                Teak.log.i("additional_data.received", Session.this.additionalData.toString());
+                            // Grab additional data. A failure says nothing about it.
+                            if (!isFailure) {
+                                Session.this.additionalData = response.optJSONObject("additional_data");
+                                if (Session.this.additionalData != null) {
+                                    Teak.log.i("additional_data.received", Session.this.additionalData.toString());
 
-                                @SuppressWarnings("deprecation")
-                                final Teak.AdditionalDataEvent event = new Teak.AdditionalDataEvent(Session.this.additionalData);
-                                whenUserIdIsReadyPost(event);
+                                    @SuppressWarnings("deprecation")
+                                    final Teak.AdditionalDataEvent event = new Teak.AdditionalDataEvent(Session.this.additionalData);
+                                    whenUserIdIsReadyPost(event);
+                                }
                             }
 
                             // Opt out state
@@ -590,7 +618,21 @@ public class Session {
                             Session.this.stateLock.unlock();
                             Session.currentSessionLock.unlock();
                         }
-                    });
+                    }
+
+                    @Override
+                    public void onRetriesExhausted() {
+                        Session.this.stateLock.lock();
+                        try {
+                            // A newer identify may still bring a profile
+                            if (identify == Session.this.identifySent && Session.this.state != State.Expired) {
+                                UserProfile.activate(Session.this.userProfile);
+                            }
+                        } finally {
+                            Session.this.stateLock.unlock();
+                        }
+                    }
+                });
             } finally {
                 Session.this.stateLock.unlock();
             }

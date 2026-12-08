@@ -1,0 +1,2 @@
+enhancement:
+  - "Launch doesn't wait for retries. If fetching settings or identifying the user fails, Teak carries on with defaults right away, including `Teak.UserDataEvent` and the post-launch summary. If a retry succeeds, `Teak.ConfigurationDataEvent` or `Teak.UserDataEvent` is sent again with the real values."

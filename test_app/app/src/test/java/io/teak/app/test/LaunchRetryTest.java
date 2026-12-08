@@ -11,6 +11,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -85,6 +86,7 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
     @Test
     public void identifyCallsBackOnTheFirstFailureAndAgainWhenTheResendAnswers() throws Exception {
         usersFailsThen("{\"country_code\":\"AA\",\"deep_link\":\"https://example.com/late\",\"user_profile\":" + PROFILE_JSON + "}");
+        stubFor(post(urlEqualTo("/me/profile")).willReturn(aResponse().withStatus(200).withBody("{}")));
         final Session session = identifyingSession();
         Teak.setStringAttribute("tier", "gold");
         final CountDownLatch queuedCall = new CountDownLatch(1);
@@ -102,7 +104,7 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         assertEquals(requestId(userSends().get(0)), requestId(userSends().get(1)));
         assertEquals("AA", get(Session.class, "countryCode", session));
         assertEquals(0, heldCount());
-        assertTrue(get(Session.class, "userProfile", session) != null);
+        await("the held write", () -> !findAll(postRequestedFor(urlEqualTo("/me/profile")).withRequestBody(containing("gold"))).isEmpty());
         // Routing a deep link a second time can claim its reward again
         assertNull(get(Session.class, "launchDataSource", session));
     }
@@ -140,8 +142,7 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
     @Test
     public void olderAnswerDoesNotReplaceANewerOne() throws Exception {
         usersFailsThen("{\"country_code\":\"AA\",\"session_id\":\"launch\"}");
-        stubFor(post(urlEqualTo(USERS_PATH)).atPriority(1).withRequestBody(containing("do_not_track_event"))
-                    .willReturn(aResponse().withStatus(200).withBody("{\"country_code\":\"BB\"}")));
+        stubFor(post(urlEqualTo(USERS_PATH)).atPriority(1).withRequestBody(containing("do_not_track_event")).willReturn(aResponse().withStatus(200).withBody("{\"country_code\":\"BB\"}")));
         final Session session = identifyingSession();
         await("first failure", () -> state(session) == Session.State.UserIdentified);
 
@@ -179,11 +180,8 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
                 applied.add(((RemoteConfigurationEvent) event).remoteConfiguration);
             }
         });
-        stubFor(post(urlEqualTo(SETTINGS_PATH)).inScenario("settings").whenScenarioStateIs(Scenario.STARTED)
-                    .willReturn(aResponse().withStatus(503).withBody("<html>503</html>"))
-                    .willSetStateTo("up"));
-        stubFor(post(urlEqualTo(SETTINGS_PATH)).inScenario("settings").whenScenarioStateIs("up")
-                    .willReturn(aResponse().withStatus(200).withBody("{\"auth\":\"settled.example\"}")));
+        stubFor(post(urlEqualTo(SETTINGS_PATH)).inScenario("settings").whenScenarioStateIs(Scenario.STARTED).willReturn(aResponse().withStatus(503).withBody("<html>503</html>")).willSetStateTo("up"));
+        stubFor(post(urlEqualTo(SETTINGS_PATH)).inScenario("settings").whenScenarioStateIs("up").willReturn(aResponse().withStatus(200).withBody("{\"auth\":\"settled.example\"}")));
 
         final Method method = RemoteConfiguration.class.getDeclaredMethod("settingsCallback", AppConfiguration.class);
         method.setAccessible(true);
@@ -198,14 +196,41 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         assertEquals("settled.example", applied.get(1).getHostnameForEndpoint("/me"));
     }
 
+    @Test
+    public void failureIsReportedOnceHoweverTheRetriesEnd() throws Exception {
+        final String outage = "<html>503</html>";
+        stubFor(post(urlEqualTo(SETTINGS_PATH)).willReturn(aResponse().withStatus(503).withBody(outage)));
+
+        useRetries(1, 1);
+        assertEquals(Arrays.asList("599 {}", "exhausted"), outcomes());
+
+        useRetries();
+        assertEquals(Arrays.asList("599 {}", "exhausted"), outcomes());
+    }
+
+    // Everything an early failure callback hears about one send
+    private static List<String> outcomes() throws Exception {
+        final List<String> heard = new CopyOnWriteArrayList<>();
+        Request.submit(null, "POST", SETTINGS_PATH, new HashMap<>(), Session.NullSession, new Request.EarlyFailureCallback() {
+            @Override
+            public void onRequestCompleted(int responseCode, String responseBody) {
+                heard.add(responseCode + " " + responseBody);
+            }
+
+            @Override
+            public void onRetriesExhausted() {
+                heard.add("exhausted");
+            }
+        });
+        await("the retries to run out", () -> heard.contains("exhausted"));
+        return heard;
+    }
+
     ///// Server
 
     private static void usersFailsThen(String answer) {
-        stubFor(post(urlEqualTo(USERS_PATH)).inScenario("users").whenScenarioStateIs(Scenario.STARTED)
-                    .willReturn(aResponse().withStatus(503).withFixedDelay(500).withBody("{}"))
-                    .willSetStateTo("up"));
-        stubFor(post(urlEqualTo(USERS_PATH)).inScenario("users").whenScenarioStateIs("up")
-                    .willReturn(aResponse().withStatus(200).withBody(answer)));
+        stubFor(post(urlEqualTo(USERS_PATH)).inScenario("users").whenScenarioStateIs(Scenario.STARTED).willReturn(aResponse().withStatus(503).withFixedDelay(500).withBody("{}")).willSetStateTo("up"));
+        stubFor(post(urlEqualTo(USERS_PATH)).inScenario("users").whenScenarioStateIs("up").willReturn(aResponse().withStatus(200).withBody(answer)));
     }
 
     private static void useRetries(int... seconds) throws Exception {

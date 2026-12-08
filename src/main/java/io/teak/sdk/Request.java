@@ -84,6 +84,13 @@ public class Request implements Runnable {
         void onRequestCompleted(int responseCode, String responseBody);
     }
 
+    // For a caller that can't wait out the retries. onRequestCompleted gets the failure as soon as the
+    // first attempt fails, and is called again only if a retry gets an answer.
+    public interface EarlyFailureCallback extends Callback {
+        // No answer is coming
+        void onRetriesExhausted();
+    }
+
     ///// Common configuration
 
     private static String teakApiKey;
@@ -644,16 +651,38 @@ public class Request implements Runnable {
             Teak.log.i("request.retry", retryLogData(responseCode));
 
             scheduleRetry((long) (delay * 1000.0f));
+
+            if (this.retry.retryIndex == 1 && this.callback instanceof EarlyFailureCallback) {
+                reportErrorResponse();
+            }
         } else {
+            this.completed = true;
             if (responseCode >= 500) {
                 // Nothing left to retry with, so this failure is dropped
                 Teak.log.e("request.retry.exhausted", retryLogData(responseCode));
-            }
-            this.completed = true;
-            if (this.callback != null) {
+                reportFailure(responseCode, responseBody);
+            } else if (this.callback != null) {
                 this.callback.onRequestCompleted(responseCode, responseBody);
             }
         }
+    }
+
+    // The last word on a request that never got an answer
+    private void reportFailure(int responseCode, String responseBody) {
+        if (this.callback instanceof EarlyFailureCallback) {
+            // With a retry behind it, the callback already has the failure
+            if (this.retry.retryIndex == 0) {
+                reportErrorResponse();
+            }
+            ((EarlyFailureCallback) this.callback).onRetriesExhausted();
+        } else if (this.callback != null) {
+            this.callback.onRequestCompleted(responseCode, responseBody);
+        }
+    }
+
+    // The same reply a dropped connection gets
+    private void reportErrorResponse() {
+        this.callback.onRequestCompleted(IHttpRequest.Response.ERROR_RESPONSE.statusCode, IHttpRequest.Response.ERROR_RESPONSE.body);
     }
 
     private Map<String, Object> retryLogData(int responseCode) {
@@ -670,13 +699,11 @@ public class Request implements Runnable {
     }
 
     // run() couldn't deliver a reply: tell the caller with the same reply a dropped connection gets.
-    // Calls the callback directly, since an error code through onRequestCompleted would retry.
+    // Skips onRequestCompleted, since an error code through it would retry.
     protected void onRequestFailed() {
         if (this.completed) return;
         this.completed = true;
-        if (this.callback != null) {
-            this.callback.onRequestCompleted(IHttpRequest.Response.ERROR_RESPONSE.statusCode, IHttpRequest.Response.ERROR_RESPONSE.body);
-        }
+        reportFailure(IHttpRequest.Response.ERROR_RESPONSE.statusCode, IHttpRequest.Response.ERROR_RESPONSE.body);
     }
 
     private static String newRequestId() {
