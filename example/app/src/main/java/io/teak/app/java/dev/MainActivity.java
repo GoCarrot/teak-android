@@ -260,6 +260,11 @@ public class MainActivity extends AppCompatActivity {
 
             bigView.put("text", "Animated notification");
             bigView.put("view_animator", animated);
+
+            JSONObject button = new JSONObject();
+            button.put("text", "Open");
+            button.put("deepLink", "teak613659812345256://example/button");
+            bigView.put("button0", button);
         } catch (Exception ignored) {
         }
 
