@@ -50,6 +50,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -143,24 +144,43 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
     @Test
     public void retriedDeepLinkClaimsTheRewardOfALaunchThatHadNoAttribution() throws Exception {
         final List<String> routed = routesTaken("/late");
-        useEndpoints("{\"rewards.gocarrot.com\":{\"/launch_reward/clicks\":{\"blackhole\":true}}}");
+
+        dispatchLateRewardLink(mock(Teak.LaunchData.class));
+
+        assertTrue(queued(Teak.RewardClaimEvent.class));
+        await("the late route", () -> !routed.isEmpty());
+    }
+
+    // A notification already claimed its reward at launch
+    @Test
+    public void retriedDeepLinkDoesNotClaimAgainForAnAttributedLaunch() throws Exception {
+        final List<String> routed = routesTaken("/late");
+
+        dispatchLateRewardLink(launchData(null));
+
+        assertFalse(queued(Teak.RewardClaimEvent.class));
+        await("the late route", () -> !routed.isEmpty());
+    }
+
+    // A deep link carrying a reward, arriving after the launch was dispatched
+    private static void dispatchLateRewardLink(Teak.LaunchData dispatched) throws Exception {
+        useEndpoints("{\"rewards.gocarrot.com\":{\"/late_reward/clicks\":{\"blackhole\":true}}}");
         enableTeak();
         final Session session = identifiedSession();
-        set(Session.class, "dispatchedLaunchData", session, mock(Teak.LaunchData.class));
+        set(Session.class, "dispatchedLaunchData", session, dispatched);
         final Teak.AttributedLaunchData late = launchData("/late");
-        set(Teak.AttributedLaunchData.class, "rewardId", late, "launch_reward");
+        set(Teak.AttributedLaunchData.class, "rewardId", late, "late_reward");
 
         final CountDownLatch claimAnswered = holdRequests();
         final Method dispatch = Session.class.getDeclaredMethod("dispatchLateDeepLink", LaunchDataSource.class, String.class);
         dispatch.setAccessible(true);
         dispatch.invoke(session, sourceFor(late), "https://example.com/late");
-        // The claim is sent from the session's queue
+        // A claim is sent from the session's queue
         ((ExecutorService) get(Session.class, "executionQueue", session)).submit(() -> {}).get(5, TimeUnit.SECONDS);
+        // So the answer's event is queued rather than posted
         set(Session.class, "state", session, Session.State.Expiring);
         claimAnswered.countDown();
-
-        await("reward event", () -> queued(Teak.RewardClaimEvent.class));
-        await("the late route", () -> !routed.isEmpty());
+        drainRequests();
     }
 
     // A push token or advertising id arriving during the retries identifies again right away
