@@ -103,14 +103,6 @@ public class DefaultAndroidNotification implements IAndroidNotification {
         }
     }
 
-    private static boolean isBlocked(@NonNull final Context context, @NonNull final AnimationEntry entry) {
-        if (NotificationBuilder.canDisplayOnChannel(context, entry.channelId)) return false;
-
-        Teak.log.i("notification.animation.blocked",
-            Helpers.mm.h("teakNotifId", entry.bundle.getString("teakNotifId"), "platformId", entry.bundle.getInt("platformId"), "channelId", entry.channelId));
-        return true;
-    }
-
     private class NotificationGroup {
         final public StatusBarNotification[] children;
         final public StatusBarNotification summary;
@@ -168,6 +160,20 @@ public class DefaultAndroidNotification implements IAndroidNotification {
         });
 
         return new NotificationGroup(childrenArr, summary);
+    }
+
+    // Whether the notification is gone: cleared (such as by the game calling cancelAll()), snoozed,
+    // or never shown. Android 6 can't be asked, for the reason given on getActiveNotificationsForGroup.
+    private boolean hasLeftTray(int platformId) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false;
+
+        final StatusBarNotification[] notifications = this.notificationManager.getActiveNotifications();
+        if (notifications == null) return false;
+
+        for (StatusBarNotification sbn : notifications) {
+            if (sbn.getId() == platformId && NOTIFICATION_TAG.equals(sbn.getTag())) return false;
+        }
+        return true;
     }
 
     @Override
@@ -254,13 +260,9 @@ public class DefaultAndroidNotification implements IAndroidNotification {
                 DefaultAndroidNotification.this.notificationManager.notify(NOTIFICATION_TAG, platformId, nativeNotification);
 
                 if (teakNotification.isAnimated) {
-                    final AnimationEntry entry = new AnimationEntry(nativeNotification, teakNotification);
-                    // The OS drops a blocked notification, so don't keep it to re-post later
-                    if (!isBlocked(context, entry)) {
-                        synchronized (DefaultAndroidNotification.this.animatedNotifications) {
-                            DefaultAndroidNotification.this.animatedNotifications.add(entry);
-                            DefaultAndroidNotification.this.scheduleScreenStateWork();
-                        }
+                    synchronized (DefaultAndroidNotification.this.animatedNotifications) {
+                        DefaultAndroidNotification.this.animatedNotifications.add(new AnimationEntry(nativeNotification, teakNotification));
+                        DefaultAndroidNotification.this.scheduleScreenStateWork();
                     }
                 }
 
@@ -342,10 +344,21 @@ public class DefaultAndroidNotification implements IAndroidNotification {
                         // Re-post under the same id, which is the one carried by every intent built
                         // at display, including the button intents inside the views
                         final int platformId = entry.bundle.getInt("platformId");
+
+                        if (hasLeftTray(platformId)) {
+                            Teak.log.i("notification.animation.cleared",
+                                Helpers.mm.h("teakNotifId", entry.bundle.getString("teakNotifId"), "platformId", platformId));
+                            entries.remove();
+                            continue;
+                        }
+
                         DefaultAndroidNotification.this.notificationManager.cancel(NOTIFICATION_TAG, platformId);
 
-                        // Blocked since it was displayed. Forget it, so unblocking can't bring it back
-                        if (isBlocked(event.context, entry)) {
+                        // Blocked after an earlier re-post moved it to the quiet channel, where it
+                        // is still showing. Forget it, so unblocking can't bring it back
+                        if (!NotificationBuilder.canDisplayOnChannel(event.context, entry.channelId)) {
+                            Teak.log.i("notification.animation.blocked",
+                                Helpers.mm.h("teakNotifId", entry.bundle.getString("teakNotifId"), "platformId", platformId, "channelId", entry.channelId));
                             entries.remove();
                             continue;
                         }
