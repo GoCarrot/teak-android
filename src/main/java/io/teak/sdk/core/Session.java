@@ -133,6 +133,10 @@ public class Session {
     // State Independent
     private LaunchDataSource launchDataSource = null;
     private boolean launchAttributionProcessed = false;
+    // What the launch was dispatched as, and whether a deep link has been acted on. Only touched on
+    // executionQueue.
+    private Teak.LaunchData dispatchedLaunchData = null;
+    private boolean launchDeepLinkRouted = false;
     // users.json sends are numbered, so a retried one can't undo what a newer one was told
     private int identifySent = 0;
     private int identifyAnswered = 0;
@@ -515,14 +519,27 @@ public class Session {
                             final boolean isRetried = this.failed;
                             this.failed = isFailure;
 
-                            // The launch has been routed by the time a retry answers, and routing it
-                            // again can claim a reward twice
-                            if (isRetried && !response.isNull("deep_link")) {
-                                Teak.log.i("deep_link.dropped_late", response.get("deep_link").toString());
-                            }
-
                             // The player has logged out or switched since this was sent
                             if (isRetried && Session.this.state == State.Expired) return;
+
+                            // Assign deep link to launch, if it is provided. Ahead of the superseded check, since
+                            // a newer identify is an update, which the server gives no deep link.
+                            if (!response.isNull("deep_link")) {
+                                try {
+                                    final String updatedDeepLink = response.getString("deep_link");
+                                    final Uri launchLink = payload.containsKey("launch_link") ? Uri.parse((String) payload.get("launch_link")) : null;
+                                    final LaunchDataSource updated = LaunchDataSource.sourceWithUpdatedDeepLink(launchData, Uri.parse(updatedDeepLink), launchLink);
+                                    // A retry can answer after the first failure has dispatched the launch
+                                    if (isRetried && Session.this.launchAttributionProcessed) {
+                                        Session.this.executionQueue.execute(() -> Session.this.dispatchLateDeepLink(updated, updatedDeepLink));
+                                    } else {
+                                        Session.this.launchDataSource = updated;
+                                    }
+                                    Teak.log.i("deep_link.processed", updatedDeepLink);
+                                } catch (Exception e) {
+                                    Teak.log.exception(e);
+                                }
+                            }
 
                             if (isRetried && identify < Session.this.identifyAnswered) {
                                 if (Session.this.serverSessionId == null && response.has("session_id")) {
@@ -552,18 +569,6 @@ public class Session {
                             // Assign country code from server if it sends it
                             if (!response.isNull("country_code")) {
                                 Session.this.countryCode = response.getString("country_code");
-                            }
-
-                            // Assign deep link to launch, if it is provided
-                            if (!isRetried && !response.isNull("deep_link")) {
-                                try {
-                                    final String updatedDeepLink = response.getString("deep_link");
-                                    final Uri launchLink = payload.containsKey("launch_link") ? Uri.parse((String) payload.get("launch_link")) : null;
-                                    Session.this.launchDataSource = LaunchDataSource.sourceWithUpdatedDeepLink(launchData, Uri.parse(updatedDeepLink), launchLink);
-                                    Teak.log.i("deep_link.processed", updatedDeepLink);
-                                } catch (Exception e) {
-                                    Teak.log.exception(e);
-                                }
                             }
 
                             // Grab user profile
@@ -710,24 +715,15 @@ public class Session {
                 // Resolve attribution Future
                 final Teak.LaunchData launchData = Session.this.launchDataSource.get(15, TimeUnit.SECONDS);
 
+                Session.this.dispatchedLaunchData = launchData;
+
                 // LaunchData should never be null, but in case it is...
                 if (launchData == null) {
                     Session.whenUserIdIsReadyPost(new Teak.PostLaunchSummaryEvent(Teak.LaunchData.Unattributed));
                     return;
                 }
 
-                if (launchData instanceof Teak.AttributedLaunchData) {
-                    final Teak.AttributedLaunchData attributedLaunchData = (Teak.AttributedLaunchData) launchData;
-
-                    // Process any rewards
-                    Session.this.checkLaunchDataForRewardAndPostEvents(attributedLaunchData);
-
-                    // Process any notifications
-                    Session.this.checkLaunchDataForNotificationAndPostEvents(attributedLaunchData);
-                }
-
-                // Process deep links even if this isn't attributed
-                Session.this.checkLaunchDataForDeepLinkAndPostEvents(launchData);
+                Session.this.dispatchLaunchData(launchData);
 
                 // Send PostLaunchSummary
                 Session.whenUserIdIsReadyPost(new Teak.PostLaunchSummaryEvent(launchData));
@@ -735,6 +731,41 @@ public class Session {
                 Teak.log.exception(e);
             }
         });
+    }
+
+    private void dispatchLaunchData(@NonNull final Teak.LaunchData launchData) {
+        if (launchData instanceof Teak.AttributedLaunchData) {
+            final Teak.AttributedLaunchData attributedLaunchData = (Teak.AttributedLaunchData) launchData;
+
+            // Process any rewards
+            checkLaunchDataForRewardAndPostEvents(attributedLaunchData);
+
+            // Process any notifications
+            checkLaunchDataForNotificationAndPostEvents(attributedLaunchData);
+        }
+
+        // Process deep links even if this isn't attributed
+        checkLaunchDataForDeepLinkAndPostEvents(launchData);
+    }
+
+    // The server's deep link, from a retried identify, for a launch that has already been dispatched
+    private void dispatchLateDeepLink(@NonNull final LaunchDataSource updated, @NonNull final String deepLink) {
+        if (!isCurrentSession()) return;
+
+        try {
+            final Teak.LaunchData launchData = updated.get(5, TimeUnit.SECONDS);
+            if (this.launchDeepLinkRouted) {
+                // Routing twice can claim a reward twice
+                Teak.log.i("deep_link.dropped_late", deepLink);
+            } else if (!(this.dispatchedLaunchData instanceof Teak.AttributedLaunchData) && launchData instanceof Teak.AttributedLaunchData) {
+                // The link couldn't be resolved at launch, so nothing has claimed its reward
+                dispatchLaunchData(launchData);
+            } else {
+                routeDeepLink(launchData);
+            }
+        } catch (Exception e) {
+            Teak.log.exception(e);
+        }
     }
 
     // This is separate so it can be removed/added independently
@@ -1097,15 +1128,23 @@ public class Session {
 
     private void checkLaunchDataForDeepLinkAndPostEvents(final Teak.LaunchData launchData) {
         try {
+            // If this was a RewardLink send the appropriate event
+            if (launchData instanceof Teak.RewardlinkLaunchData) {
+                Session.whenUserIdIsReadyPost(new Teak.LaunchFromLinkEvent((Teak.RewardlinkLaunchData) launchData));
+            }
+
+            routeDeepLink(launchData);
+        } catch (Exception e) {
+            Teak.log.exception(e);
+        }
+    }
+
+    private void routeDeepLink(final Teak.LaunchData launchData) {
+        try {
             final TeakConfiguration teakConfiguration = TeakConfiguration.get();
             if (launchData instanceof Teak.AttributedLaunchData) {
                 // This is an attributed launch, it came from a Teak source
                 final Teak.AttributedLaunchData attributedLaunchData = (Teak.AttributedLaunchData) launchData;
-
-                // If this was a RewardLink send the appropriate event
-                if (attributedLaunchData instanceof Teak.RewardlinkLaunchData) {
-                    Session.whenUserIdIsReadyPost(new Teak.LaunchFromLinkEvent((Teak.RewardlinkLaunchData) attributedLaunchData));
-                }
 
                 // If TeakLinks will not handle the deep link, then it's an external deep link and
                 // so we should launch an intent with it
@@ -1119,19 +1158,20 @@ public class Session {
                     uriIntent.putExtra("teakSessionProcessed", true);
                     try {
                         teakConfiguration.appConfiguration.applicationContext.startActivity(uriIntent);
+                        this.launchDeepLinkRouted = true;
                     } catch (android.content.ActivityNotFoundException e) {
                         // Ignored.
                     }
                 } else {
                     // Otherwise, handle the deep link
-                    DeepLink.processUri(attributedLaunchData.deepLink);
+                    this.launchDeepLinkRouted |= DeepLink.processUri(attributedLaunchData.deepLink);
                 }
             } else {
                 // If this is not an attributed launch, then we should check to see if TeakLinks can
                 // do anything with the **launchLink**, because a customer may still want to use the
                 // TeakLink system outside of the context of a Teak Reward Link, and that should still
                 // function properly.
-                DeepLink.processUri(launchData.launchLink);
+                this.launchDeepLinkRouted |= DeepLink.processUri(launchData.launchLink);
             }
         } catch (Exception e) {
             Teak.log.exception(e);

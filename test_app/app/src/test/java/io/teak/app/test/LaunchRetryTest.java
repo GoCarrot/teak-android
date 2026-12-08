@@ -1,5 +1,7 @@
 package io.teak.app.test;
 
+import android.net.Uri;
+
 import com.github.tomakehurst.wiremock.stubbing.Scenario;
 import com.github.tomakehurst.wiremock.verification.LoggedRequest;
 
@@ -14,10 +16,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -30,6 +34,7 @@ import io.teak.sdk.TeakInstance;
 import io.teak.sdk.configuration.AppConfiguration;
 import io.teak.sdk.configuration.DebugConfiguration;
 import io.teak.sdk.configuration.RemoteConfiguration;
+import io.teak.sdk.core.DeepLink;
 import io.teak.sdk.core.LaunchDataSource;
 import io.teak.sdk.core.Session;
 import io.teak.sdk.core.TeakCore;
@@ -46,13 +51,11 @@ import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.mockito.ArgumentMatchers.any;
 
 /**
@@ -116,26 +119,123 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         await("the held write", () -> !findAll(postRequestedFor(urlEqualTo("/me/profile")).withRequestBody(containing("gold"))).isEmpty());
     }
 
-    // The launch is routed on the first failure, and routing it again can claim its reward twice
     @Test
-    public void retriedAnswerDoesNotRouteItsDeepLink() throws Exception {
+    public void retriedDeepLinkIsRoutedWhenTheLaunchRoutedNone() throws Exception {
+        final List<String> routed = routesTaken("/launch", "/late");
+
+        retriedDeepLinkAnswer(launchData(null), launchData("/late"));
+
+        await("the late route", () -> !routed.isEmpty());
+        assertEquals(Arrays.asList("/late"), routed);
+    }
+
+    // Routing a second link can claim its reward twice
+    @Test
+    public void retriedDeepLinkIsIgnoredWhenTheLaunchAlreadyRoutedOne() throws Exception {
+        final List<String> routed = routesTaken("/launch", "/late");
+
+        retriedDeepLinkAnswer(launchData("/launch"), launchData("/late"));
+
+        assertEquals(Arrays.asList("/launch"), routed);
+    }
+
+    // The link couldn't be resolved offline, so the server's answer is the first sight of its reward
+    @Test
+    public void retriedDeepLinkClaimsTheRewardOfALaunchThatHadNoAttribution() throws Exception {
+        final List<String> routed = routesTaken("/late");
+        useEndpoints("{\"rewards.gocarrot.com\":{\"/launch_reward/clicks\":{\"blackhole\":true}}}");
+        enableTeak();
+        final Session session = identifiedSession();
+        set(Session.class, "dispatchedLaunchData", session, mock(Teak.LaunchData.class));
+        final Teak.AttributedLaunchData late = launchData("/late");
+        set(Teak.AttributedLaunchData.class, "rewardId", late, "launch_reward");
+
+        final CountDownLatch claimAnswered = holdRequests();
+        final Method dispatch = Session.class.getDeclaredMethod("dispatchLateDeepLink", LaunchDataSource.class, String.class);
+        dispatch.setAccessible(true);
+        dispatch.invoke(session, sourceFor(late), "https://example.com/late");
+        // The claim is sent from the session's queue
+        ((ExecutorService) get(Session.class, "executionQueue", session)).submit(() -> {}).get(5, TimeUnit.SECONDS);
+        set(Session.class, "state", session, Session.State.Expiring);
+        claimAnswered.countDown();
+
+        await("reward event", () -> queued(Teak.RewardClaimEvent.class));
+        await("the late route", () -> !routed.isEmpty());
+    }
+
+    // A push token or advertising id arriving during the retries identifies again right away
+    @Test
+    public void retriedDeepLinkIsRoutedAfterANewerIdentifyAnswered() throws Exception {
+        final List<String> routed = routesTaken("/late");
+        stubFor(post(urlEqualTo(USERS_PATH)).atPriority(1).withRequestBody(containing("do_not_track_event")).willReturn(aResponse().withStatus(200).withBody("{\"country_code\":\"BB\"}")));
+        final Session session = launchingSession(launchData(null), launchData("/late"));
+        await("first failure", () -> state(session) == Session.State.UserIdentified);
+
+        identify(session);
+        await("newer answer", () -> "BB".equals(read(Session.class, "countryCode", session)));
+        await("resend", () -> userSends().size() == 3);
+        drainRoutes(session);
+
+        await("the late route", () -> !routed.isEmpty());
+    }
+
+    // An identify that fails once, so the launch is dispatched, and then answers with a deep link
+    private static void retriedDeepLinkAnswer(Teak.AttributedLaunchData atLaunch, Teak.AttributedLaunchData fromServer) throws Exception {
+        final Session session = launchingSession(atLaunch, fromServer);
+        await("resend", () -> userSends().size() == 2);
+        drainRoutes(session);
+        assertEquals("AA", get(Session.class, "countryCode", session));
+    }
+
+    private static Session launchingSession(Teak.AttributedLaunchData atLaunch, Teak.AttributedLaunchData fromServer) throws Exception {
         usersFailsThen("{\"country_code\":\"AA\",\"deep_link\":\"https://example.com/late\"}");
+        when(atLaunch.mergeDeepLink(any())).thenReturn(fromServer);
+        // Dispatch waits for deep link registration, which a game's first activity finishes
+        ((FutureTask<?>) get(Teak.class, "waitForDeepLink", null)).run();
+        final Session session = newSession();
+        set(Session.class, "launchDataSource", session, sourceFor(atLaunch));
+        configure(session);
+        return session;
+    }
+
+    private static void drainRoutes(Session session) throws Exception {
+        drainRequests();
+        ((ExecutorService) get(Session.class, "executionQueue", session)).submit(() -> {}).get(5, TimeUnit.SECONDS);
+        // Route handlers run on their own queue
+        ((ExecutorService) get(DeepLink.class, "executor", null)).submit(() -> {}).get(5, TimeUnit.SECONDS);
+    }
+
+    // The paths whose route handlers have run
+    private static List<String> routesTaken(String... paths) throws Exception {
+        DeepLink.routes.clear();
+        final List<String> routed = new CopyOnWriteArrayList<>();
+        for (String path : paths) {
+            Teak.registerDeepLink(path, "", "", new Teak.DeepLink() {
+                @Override
+                public void call(Map<String, Object> parameters) {
+                    routed.add(path);
+                }
+            });
+        }
+        await("routes", () -> DeepLink.routes.size() == paths.length);
+        return routed;
+    }
+
+    private static Teak.AttributedLaunchData launchData(String path) throws Exception {
         final Teak.AttributedLaunchData launchData = mock(Teak.AttributedLaunchData.class);
+        if (path != null) {
+            // Uri.parse returns nothing in unit tests
+            final Uri uri = mock(Uri.class);
+            when(uri.toString()).thenReturn("teak" + TestAppId + "://" + path);
+            set(Teak.AttributedLaunchData.class, "deepLink", launchData, uri);
+        }
+        return launchData;
+    }
+
+    private static LaunchDataSource sourceFor(Teak.LaunchData launchData) throws Exception {
         final Constructor<LaunchDataSource> constructor = LaunchDataSource.class.getDeclaredConstructor(Future.class);
         constructor.setAccessible(true);
-        final LaunchDataSource source = constructor.newInstance(Helpers.futureForValue((Teak.LaunchData) launchData));
-        final Session session = newSession();
-        set(Session.class, "launchDataSource", session, source);
-        // Dispatching it would wait on deep link registration, which never happens here
-        set(Session.class, "launchAttributionProcessed", session, true);
-        configure(session);
-
-        await("resend", () -> userSends().size() == 2);
-        drainRequests();
-
-        assertEquals("AA", get(Session.class, "countryCode", session));
-        verify(launchData, never()).mergeDeepLink(any());
-        assertSame(source, get(Session.class, "launchDataSource", session));
+        return constructor.newInstance(Helpers.futureForValue(launchData));
     }
 
     @Test
@@ -225,23 +325,12 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
     public void rewardClaimInFlightDoesNotHoldTheSessionQueue() throws Exception {
         // Blackholed, so the claim never reaches the real rewards host
         useEndpoints("{\"rewards.gocarrot.com\":{\"/launch_reward/clicks\":{\"blackhole\":true}}}");
-        // isEnabled() isn't visible from here
-        Teak.Instance = mock(TeakInstance.class,
-            invocation -> "isEnabled".equals(invocation.getMethod().getName()) ? true : RETURNS_DEFAULTS.answer(invocation));
-        final Session session = newSession();
-        set(Session.class, "userId", session, "launch_retry_user");
-        set(Session.class, "state", session, Session.State.UserIdentified);
-        set(Session.class, "currentSession", null, session);
+        enableTeak();
+        final Session session = identifiedSession();
         final Teak.AttributedLaunchData launchData = mock(Teak.AttributedLaunchData.class);
         set(Teak.AttributedLaunchData.class, "rewardId", launchData, "launch_reward");
 
-        final CountDownLatch claimAnswered = new CountDownLatch(1);
-        ((ExecutorService) get(Request.class, "requestExecutor", null)).execute(() -> {
-            try {
-                claimAnswered.await(10, TimeUnit.SECONDS);
-            } catch (InterruptedException ignored) {
-            }
-        });
+        final CountDownLatch claimAnswered = holdRequests();
         final Method claim = Session.class.getDeclaredMethod("checkLaunchDataForRewardAndPostEvents", Teak.AttributedLaunchData.class);
         claim.setAccessible(true);
         claim.invoke(session, launchData);
@@ -374,6 +463,32 @@ public class LaunchRetryTest extends TeakHttpUnitTest {
         // heartbeat, so reaching UserIdentified doesn't ping the real server.
         TeakConfiguration.get().remoteConfiguration = (RemoteConfiguration) get(Request.class, "remoteConfiguration", null);
         return session;
+    }
+
+    private static Session identifiedSession() throws Exception {
+        final Session session = newSession();
+        set(Session.class, "userId", session, "launch_retry_user");
+        set(Session.class, "state", session, Session.State.UserIdentified);
+        set(Session.class, "currentSession", null, session);
+        return session;
+    }
+
+    // isEnabled() isn't visible from here
+    private static void enableTeak() {
+        Teak.Instance = mock(TeakInstance.class,
+            invocation -> "isEnabled".equals(invocation.getMethod().getName()) ? true : RETURNS_DEFAULTS.answer(invocation));
+    }
+
+    // Nothing is sent until the latch is released
+    private static CountDownLatch holdRequests() throws Exception {
+        final CountDownLatch release = new CountDownLatch(1);
+        ((ExecutorService) get(Request.class, "requestExecutor", null)).execute(() -> {
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+        });
+        return release;
     }
 
     // A real identify, on its way
