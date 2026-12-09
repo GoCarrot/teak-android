@@ -1,2 +1,0 @@
-enhancement:
-  - "The API docs for `Teak.Notification.schedule` now say that the creative must already exist."

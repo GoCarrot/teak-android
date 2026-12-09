@@ -1,2 +1,0 @@
-bug:
-  - "Animated notifications are re-displayed after the screen turns off, so they animate again, as long as the game is still running in memory. Teak checks the screen periodically, so this isn't immediate."

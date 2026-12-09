@@ -1,2 +1,0 @@
-bug:
-  - "Events retried after a server error or a dropped connection are no longer counted twice."

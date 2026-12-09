@@ -1,4 +1,0 @@
-bug:
-  - "Google Play purchases are now tracked in apps built with R8 or ProGuard minification that renamed or stripped `ProductDetailsResponseListener.onProductDetailsResponse`, `QueryProductDetailsResult.getProductDetailsList`, or `BuildConfig.VERSION_NAME`."
-enhancement:
-  - "Improved internal logging."
