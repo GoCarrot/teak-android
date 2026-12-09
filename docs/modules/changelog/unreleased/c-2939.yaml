@@ -1,2 +1,2 @@
 enhancement:
-  - "A request that gets no reply (a timeout, a dropped connection) or a server error is now retried once, after about 2 seconds. A call that reports a result reports the failure after the retry."
+  - "Requests that time out, can't connect or get a server error are now retried, once after about 2 seconds by default. Teak's server can set a different schedule, as it does for events, player properties and identifying the user. A call that reports a result reports the failure after the last retry. Notification receipts and push health checks are not retried by default."
