@@ -3,7 +3,7 @@ enhancement:
   - "Improved internal logging."
   - "`setChannelState`, `setCategoryState`, `Teak.Notification.schedule` and `rewardFromRewardId` no longer start a thread per call to wait for their reply. Calls made before the user is identified hold no thread while they wait."
   - "SDK requests now time out instead of waiting forever on a connection that stops replying: 10 seconds to connect and, by default, 60 seconds without a reply. Teak can change the reply timeout for each game. A hung connection no longer holds up the requests behind it."
-  - "Requests that time out, can't connect or get a server error are now retried, once after about 2 seconds by default. Teak's server can set a different schedule, as it does for events, player properties and identifying the user. A call that reports a result reports the failure after the last retry. Notification receipts and push health checks are not retried by default."
+  - "Requests to the Teak API that time out, can't connect, lose their connection or get a server error are now retried. Identify, player property and event requests are retried up to three times, after about 2, 10 and 30 seconds. Other requests are retried once, after about 2 seconds. A call that reports a result reports the failure after the last retry. Notification receipts and push health checks are not retried."
 bug:
   - "Google Play purchases are now tracked in apps built with R8 or ProGuard minification that renamed or stripped `ProductDetailsResponseListener.onProductDetailsResponse`, `QueryProductDetailsResult.getProductDetailsList`, or `BuildConfig.VERSION_NAME`."
   - "Google Play purchases that are still pending payment are no longer sent to Teak."
