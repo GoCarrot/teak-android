@@ -3,7 +3,7 @@ enhancement:
   - "Improved internal logging."
   - "`setChannelState`, `setCategoryState`, `Teak.Notification.schedule` and `rewardFromRewardId` no longer start a thread per call to wait for their reply. Calls made before the user is identified hold no thread while they wait."
   - "SDK requests now time out instead of waiting forever on a connection that stops replying: 10 seconds to connect and, by default, 60 seconds without a reply. Teak can change the reply timeout for each game. A hung connection no longer holds up the requests behind it."
-  - "Requests to the Teak API that time out, can't connect, lose their connection or get a server error are now retried. Identify, player property and event requests are retried up to three times, after about 2, 10 and 30 seconds. Other requests are retried once, after about 2 seconds. A call that reports a result reports the failure after the last retry. Notification receipts and push health checks are not retried."
+  - "Requests to the Teak API that time out, can't connect, lose their connection or get a server error are now retried. Identify, player property and event requests are retried on the schedule Teak serves for them, currently up to three times, after about 2, 10 and 30 seconds. Other requests are retried once, after about 2 seconds. A call that reports a result reports the failure after the last retry. Notification receipts and push health checks are not retried."
 bug:
   - "Google Play purchases are now tracked in apps built with R8 or ProGuard minification that renamed or stripped `ProductDetailsResponseListener.onProductDetailsResponse`, `QueryProductDetailsResult.getProductDetailsList`, or `BuildConfig.VERSION_NAME`."
   - "Google Play purchases that are still pending payment are no longer sent to Teak."
@@ -15,7 +15,7 @@ bug:
   - "The `Future` returned by `setChannelState`, `setCategoryState` and the notification schedule, cancel and reward calls now completes with an error reply when its request can't be sent, instead of never completing."
   - "Events retried after a server error or a dropped connection are no longer counted twice."
   - "Player properties and other request content with non-ASCII text, such as `é` or Japanese, were sent with each character cut to one byte. They now reach Teak as UTF-8."
-  - Remote logging on app launch now follows the saved `log_remote` setting rather than `verbose_logging`
+  - "Remote logging on app launch now follows the saved `log_remote` setting rather than `verbose_logging`."
   - "Fixed player properties set as the game goes to the background sometimes missing the profile update sent then, or waiting until the game returned to the foreground and being lost if the app was closed first."
   - "Fixed player properties set in quick succession possibly being applied out of order."
   - "Fixed a rare deadlock when an SDK call, such as setting a player property or tracking an event, overlapped with user identification completing."
