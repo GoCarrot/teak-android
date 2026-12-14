@@ -2,8 +2,6 @@ package io.teak.sdk.io;
 
 import android.app.Notification;
 import android.app.NotificationManager;
-import android.app.PendingIntent;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
@@ -16,12 +14,11 @@ import org.greenrobot.eventbus.Subscribe;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
-import java.util.Random;
+import java.util.Iterator;
 import java.util.Objects;
 import java.util.Arrays;
 
 import androidx.annotation.NonNull;
-import androidx.work.Data;
 import io.teak.sdk.Helpers;
 import io.teak.sdk.NotificationBuilder;
 import io.teak.sdk.Teak;
@@ -44,9 +41,12 @@ public class DefaultAndroidNotification implements IAndroidNotification {
     private static class AnimationEntry {
         final Notification notification;
         final Bundle bundle;
+        // A re-post moves the notification to the quiet channel, so keep the one it was built for
+        final String channelId;
 
         AnimationEntry(Notification notification, TeakNotification teakNotification) {
             this.notification = notification;
+            this.channelId = NotificationCompat.getChannelId(notification);
             this.bundle = teakNotification.bundle;
             this.bundle.putInt("platformId", teakNotification.platformId);
         }
@@ -96,12 +96,8 @@ public class DefaultAndroidNotification implements IAndroidNotification {
 
     private void scheduleScreenStateWork() {
         try {
-            if (this.animatedNotifications.size() > 0) {
-                final Data data = new Data.Builder()
-                                      .putInt(IAndroidNotification.ANIMATED_NOTIFICATION_COUNT_KEY, this.animatedNotifications.size())
-                                      .build();
-                this.deviceScreenState.scheduleScreenStateWork(data);
-            }
+            // Forwarded even at zero, which is what stops the screen state polling
+            this.deviceScreenState.scheduleScreenStateWork(this.animatedNotifications.size());
         } catch (Exception e) {
             Teak.log.exception(e, false);
         }
@@ -166,6 +162,20 @@ public class DefaultAndroidNotification implements IAndroidNotification {
         return new NotificationGroup(childrenArr, summary);
     }
 
+    // Whether the notification is gone: cleared (such as by the game calling cancelAll()), snoozed,
+    // or never shown. Android 6 can't be asked, for the reason given on getActiveNotificationsForGroup.
+    private boolean hasLeftTray(int platformId) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false;
+
+        final StatusBarNotification[] notifications = this.notificationManager.getActiveNotifications();
+        if (notifications == null) return false;
+
+        for (StatusBarNotification sbn : notifications) {
+            if (sbn.getId() == platformId && NOTIFICATION_TAG.equals(sbn.getTag())) return false;
+        }
+        return true;
+    }
+
     @Override
     public void cancelNotification(int platformId, final @NonNull Context context, final String groupKey) {
         Teak.log.i("notification.cancel", Helpers.mm.h("platformId", platformId));
@@ -224,7 +234,9 @@ public class DefaultAndroidNotification implements IAndroidNotification {
                 }
             }
             this.animatedNotifications.removeAll(removeList);
-            this.scheduleScreenStateWork();
+            if (!removeList.isEmpty()) {
+                this.scheduleScreenStateWork();
+            }
         }
     }
 
@@ -325,10 +337,31 @@ public class DefaultAndroidNotification implements IAndroidNotification {
 
         this.handler.postDelayed(() -> {
             synchronized (DefaultAndroidNotification.this.animatedNotifications) {
-                Random rng = new Random();
-                for (final AnimationEntry entry : DefaultAndroidNotification.this.animatedNotifications) {
+                final Iterator<AnimationEntry> entries = DefaultAndroidNotification.this.animatedNotifications.iterator();
+                while (entries.hasNext()) {
+                    final AnimationEntry entry = entries.next();
                     try {
-                        DefaultAndroidNotification.this.notificationManager.cancel(NOTIFICATION_TAG, entry.bundle.getInt("platformId"));
+                        // Re-post under the same id, which is the one carried by every intent built
+                        // at display, including the button intents inside the views
+                        final int platformId = entry.bundle.getInt("platformId");
+
+                        if (hasLeftTray(platformId)) {
+                            Teak.log.i("notification.animation.cleared",
+                                Helpers.mm.h("teakNotifId", entry.bundle.getString("teakNotifId"), "platformId", platformId));
+                            entries.remove();
+                            continue;
+                        }
+
+                        DefaultAndroidNotification.this.notificationManager.cancel(NOTIFICATION_TAG, platformId);
+
+                        // Blocked after an earlier re-post moved it to the quiet channel, where it
+                        // is still showing. Forget it, so unblocking can't bring it back
+                        if (!NotificationBuilder.canDisplayOnChannel(event.context, entry.channelId)) {
+                            Teak.log.i("notification.animation.blocked",
+                                Helpers.mm.h("teakNotifId", entry.bundle.getString("teakNotifId"), "platformId", platformId, "channelId", entry.channelId));
+                            entries.remove();
+                            continue;
+                        }
 
                         class Deprecated {
                             @SuppressWarnings("deprecation")
@@ -341,8 +374,6 @@ public class DefaultAndroidNotification implements IAndroidNotification {
                         final Deprecated deprecated = new Deprecated();
                         deprecated.assignDeprecated();
 
-                        entry.bundle.putInt("platformId", rng.nextInt());
-
                         // Fire burn, and cauldron bubble...
                         if (notificationChannelId != null) {
                             try {
@@ -353,23 +384,10 @@ public class DefaultAndroidNotification implements IAndroidNotification {
                             }
                         }
 
-                        // Now it needs new intents
-                        ComponentName cn = new ComponentName(event.context.getPackageName(), "io.teak.sdk.Teak");
-
-                        // Create intent to fire if/when notification is cleared
-                        Intent pushClearedIntent = new Intent(event.context.getPackageName() + TeakNotification.TEAK_NOTIFICATION_CLEARED_INTENT_ACTION_SUFFIX);
-                        pushClearedIntent.putExtras(entry.bundle);
-                        pushClearedIntent.setComponent(cn);
-                        entry.notification.deleteIntent = PendingIntent.getBroadcast(event.context, rng.nextInt(), pushClearedIntent, PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
-
-                        // Create intent to fire if/when notification is opened, attach bundle info
-                        Intent pushOpenedIntent = new Intent(event.context.getPackageName() + TeakNotification.TEAK_NOTIFICATION_OPENED_INTENT_ACTION_SUFFIX);
-                        pushOpenedIntent.putExtras(entry.bundle);
-                        pushOpenedIntent.setComponent(cn);
-                        entry.notification.contentIntent = PendingIntent.getBroadcast(event.context, rng.nextInt(), pushOpenedIntent, PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
-
-                        DefaultAndroidNotification.this.notificationManager.notify(NOTIFICATION_TAG, entry.bundle.getInt("platformId"), entry.notification);
+                        DefaultAndroidNotification.this.notificationManager.notify(NOTIFICATION_TAG, platformId, entry.notification);
                         TeakEvent.postEvent(new NotificationReDisplayEvent(entry.bundle, entry.notification));
+                        Teak.log.i("notification.animation.redisplay",
+                            Helpers.mm.h("teakNotifId", entry.bundle.getString("teakNotifId"), "platformId", platformId));
                     } catch (Exception e) {
                         Teak.log.exception(e);
                     }

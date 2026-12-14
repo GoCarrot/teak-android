@@ -2,6 +2,7 @@ package io.teak.sdk;
 
 import java.math.BigInteger;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -31,17 +32,19 @@ import io.teak.sdk.json.JSONObject;
 public class Request implements Runnable {
     public static final int DEFAULT_PORT = 443;
     public static final int MOCKED_PORT = 8080;
+    private static final String PARSNIP_HOSTNAME = "parsnip.gocarrot.com";
     private final String endpoint;
     private final String hostname;
     private final String method;
     protected final Map<String, Object> payload;
-    private final Session session;
-    private final String requestId;
+    protected final Session session;
+    private volatile String requestId;
     private final Callback callback;
     protected boolean sent;
 
     @SuppressWarnings("WeakerAccess")
     protected final boolean blackhole;
+    protected volatile boolean completed = false;
     @SuppressWarnings("WeakerAccess")
     protected final RetryConfiguration retry;
     @SuppressWarnings("WeakerAccess")
@@ -54,9 +57,11 @@ public class Request implements Runnable {
         float[] times;
         int retryIndex;
 
+        // The retries for an endpoint the server's settings don't give any. Settings can turn
+        // them off for an endpoint with an empty `times`.
         RetryConfiguration() {
-            this.jitter = 0.0f;
-            this.times = new float[] {};
+            this.jitter = 2.0f;
+            this.times = new float[] {2.0f};
             this.retryIndex = 0;
         }
     }
@@ -122,6 +127,12 @@ public class Request implements Runnable {
     ///// Remote Configuration
 
     protected static RemoteConfiguration remoteConfiguration;
+
+    // Per-game read timeout; the default until settings.json arrives.
+    public static int readTimeoutMs() {
+        final RemoteConfiguration configuration = Request.remoteConfiguration;
+        return configuration == null ? DefaultHttpRequest.DEFAULT_READ_TIMEOUT_MS : configuration.requestTimeoutMs;
+    }
 
     public static void registerStaticEventListeners() {
         TeakEvent.addEventListener(event -> {
@@ -196,6 +207,15 @@ public class Request implements Runnable {
                 callback.onRequestCompleted(responseCode, responseBody);
             }
         }
+
+        @Override
+        protected void onRequestFailed() {
+            if (this.completed) return;
+            super.onRequestFailed();
+            for (Callback callback : this.callbacks) {
+                callback.onRequestCompleted(IHttpRequest.Response.ERROR_RESPONSE.statusCode, IHttpRequest.Response.ERROR_RESPONSE.body);
+            }
+        }
     }
 
     private static class BatchedParsnipRequest extends BatchedRequest {
@@ -257,6 +277,11 @@ public class Request implements Runnable {
 
         @Override
         synchronized boolean add(@NonNull String endpoint, @Nullable Map<String, Object> payload, @Nullable Callback callback) {
+            // A sent batch's body is what a retry resends, so it can't take more events
+            if (this.sent) {
+                return false;
+            }
+
             // Check to see if current batchContents has action, and if so, sum the durations
             ListIterator<Map<String, Object>> itr = this.batchContents.listIterator();
             while (itr.hasNext()) {
@@ -348,7 +373,7 @@ public class Request implements Runnable {
 
         BatchedRequest batch = null;
 
-        if ("parsnip.gocarrot.com".equals(hostname) &&
+        if (PARSNIP_HOSTNAME.equals(hostname) &&
             !("/notification_received".equals(endpoint))) {
             batch = BatchedParsnipRequest.getCurrentBatch(hostname, session);
         } else if ("/me/events".equals(endpoint)) {
@@ -380,7 +405,7 @@ public class Request implements Runnable {
         this.endpoint = endpoint;
         this.payload = new HashMap<>(payload);
         this.session = session;
-        this.requestId = UUID.randomUUID().toString().replace("-", "");
+        this.requestId = newRequestId();
         this.callback = callback;
         this.sent = false;
 
@@ -396,6 +421,11 @@ public class Request implements Runnable {
         boolean blackhole = false;
         RetryConfiguration retry = new RetryConfiguration();
         BatchConfiguration batch = new BatchConfiguration();
+
+        // Notification receipts and push health checks aren't resent unless settings ask for it
+        if (PARSNIP_HOSTNAME.equals(hostname)) {
+            retry.times = new float[] {};
+        }
 
         // Configure if possible
         try {
@@ -493,16 +523,21 @@ public class Request implements Runnable {
     public void run() {
         this.sent = true;
 
-        if (this.blackhole) return;
+        if (this.blackhole) {
+            Teak.log.i("request.blackholed", Helpers.mm.h("endpoint", this.endpoint));
+            this.onRequestFailed();
+            return;
+        }
 
         final boolean isMockedRequest = Request.remoteConfiguration != null && Request.remoteConfiguration.isMocked;
 
-        final SecretKeySpec keySpec = new SecretKeySpec(Request.teakApiKey.getBytes(), "HmacSHA256");
-        String sig;
-        final JSONObject jsonPayload = new JSONObject(this.payload);
-        final String requestBody = jsonPayload.toString();
-
+        final String requestBody;
+        final String sig;
         try {
+            final SecretKeySpec keySpec = new SecretKeySpec(Request.teakApiKey.getBytes(), "HmacSHA256");
+            this.payload.put("request_id", this.requestId);
+            requestBody = new JSONObject(this.payload).toString();
+
             if (this.hostname == null) {
                 throw new IllegalArgumentException("Hostname is NULL for " + this.endpoint);
             }
@@ -514,19 +549,20 @@ public class Request implements Runnable {
                 {
                     final Mac mac = Mac.getInstance("HmacSHA256");
                     mac.init(keySpec);
-                    final byte[] result = mac.doFinal(requestBody.getBytes());
+                    final byte[] result = mac.doFinal(requestBody.getBytes(StandardCharsets.UTF_8));
                     requestBodyHash = Helpers.bytesToHex(result);
                 }
                 {
                     final String stringToSign = "TeakV2-HMAC-SHA256\n" + this.method + "\n" + this.hostname + "\n" + this.endpoint + "\n" + requestBodyHash + "\n";
                     final Mac mac = Mac.getInstance("HmacSHA256");
                     mac.init(keySpec);
-                    final byte[] result = mac.doFinal(stringToSign.getBytes());
+                    final byte[] result = mac.doFinal(stringToSign.getBytes(StandardCharsets.UTF_8));
                     sig = Helpers.bytesToHex(result);
                 }
             }
         } catch (Exception e) {
             Teak.log.exception(e);
+            this.onRequestFailed();
             return;
         }
 
@@ -537,7 +573,7 @@ public class Request implements Runnable {
                 this.hostname,
                 isMockedRequest ? Request.MOCKED_PORT : Request.DEFAULT_PORT,
                 this.endpoint);
-            final IHttpRequest request = new DefaultHttpRequest();
+            final IHttpRequest request = new DefaultHttpRequest(DefaultHttpRequest.DEFAULT_CONNECT_TIMEOUT_MS, readTimeoutMs());
             final IHttpRequest.Response response = request.synchronousRequest(url, this.method, requestBody, sig);
 
             final int statusCode = response == null ? 0 : response.statusCode;
@@ -580,6 +616,7 @@ public class Request implements Runnable {
             } else {
                 Teak.log.exception(e);
             }
+            this.onRequestFailed();
         } catch (Exception e) {
             // DeadSystemException added in API 24 — typed instanceof check is safe.
             if (android.os.Build.VERSION.SDK_INT >= 24 && e instanceof android.os.DeadSystemException) {
@@ -587,6 +624,7 @@ public class Request implements Runnable {
             } else {
                 Teak.log.exception(e);
             }
+            this.onRequestFailed();
         }
     }
 
@@ -603,11 +641,55 @@ public class Request implements Runnable {
             if (delay < 0.0f) delay = 0.0f;
 
             this.retry.retryIndex++;
+            Teak.log.i("request.retry", retryLogData(responseCode));
 
-            Request.requestExecutor.schedule(this, (long) (delay * 1000.0f), TimeUnit.MILLISECONDS);
-        } else if (this.callback != null) {
-            this.callback.onRequestCompleted(responseCode, responseBody);
+            scheduleRetry((long) (delay * 1000.0f));
+        } else {
+            if (responseCode >= 500) {
+                // Nothing left to retry with, so this failure is dropped
+                Teak.log.e("request.retry.exhausted", retryLogData(responseCode));
+            }
+            this.completed = true;
+            if (this.callback != null) {
+                this.callback.onRequestCompleted(responseCode, responseBody);
+            }
         }
+    }
+
+    private Map<String, Object> retryLogData(int responseCode) {
+        final Map<String, Object> data = this.toMap();
+        data.remove("payload");
+        data.put("status", responseCode);
+        return data;
+    }
+
+    // Re-runs this request after a 5xx. A subclass that sends from somewhere other than
+    // requestExecutor, or that gates run(), overrides this to get its retry to Request.run().
+    protected void scheduleRetry(long delayMs) {
+        Request.requestExecutor.schedule(this, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    // run() couldn't deliver a reply: tell the caller with the same reply a dropped connection gets.
+    // Calls the callback directly, since an error code through onRequestCompleted would retry.
+    protected void onRequestFailed() {
+        if (this.completed) return;
+        this.completed = true;
+        if (this.callback != null) {
+            this.callback.onRequestCompleted(IHttpRequest.Response.ERROR_RESPONSE.statusCode, IHttpRequest.Response.ERROR_RESPONSE.body);
+        }
+    }
+
+    private static String newRequestId() {
+        return UUID.randomUUID().toString().replace("-", "");
+    }
+
+    // A retry re-runs this object and keeps its id. A request object that is sent again with
+    // new content calls this first, so the server doesn't treat the new send as a duplicate. It also
+    // starts the retry ladder over.
+    protected void renewRequestId() {
+        this.requestId = newRequestId();
+        this.completed = false;
+        this.retry.retryIndex = 0;
     }
 
     private Map<String, Object> toMap() {
