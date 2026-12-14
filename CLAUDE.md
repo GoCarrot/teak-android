@@ -32,6 +32,13 @@ The `example/` harness app takes gradle property overrides (`-P…`):
 
 `-PbillingVersion` links the example against that Play Billing version so you can exercise Teak's store path on 8.x/9.x without editing the build file (any 8.x/9.x value works as-is; 7.x also needs `MainActivity`'s product-details callback reverted to the `List<ProductDetails>` shape).
 
+```bash
+(cd example && ./gradlew :app:assembleGoogleRelease -Pminify=true)                           # R8 on, so Teak's consumer proguard.txt is exercised
+(cd example && ./gradlew :app:assembleGoogleRelease -Pminify=true -PextraProguard=/abs/rules.pro)  # layer host-side rules on top
+```
+
+`-PextraProguard` resolves relative to `example/app`, so pass an absolute path. The release APK comes out unsigned: `zipalign -p 4` then `apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android` to install it over a debug build. Release builds log nothing locally; launch with `adb shell am start -a android.intent.action.VIEW -d 'teak<appId>://x?teak_log=true'` to force Teak logging.
+
 ## CI Checks to Know About
 
 These run in CI and will fail the build if violated:
@@ -135,7 +142,7 @@ The changelog is published to the documentation site. Source of truth is YAML fi
 
 - **Adding entries:** When a user-facing change is made, add a fragment named for its issue, e.g. `docs/modules/changelog/unreleased/c-834.yaml`, with the entry under the appropriate category. One file per change, so parallel PRs don't conflict. Never edit someone else's fragment to add yours.
 - **Important:** fragments live in `unreleased/`, NOT in `versions/`. `doxygen2adoc` requires version file names in `versions/`.
-- **Check:** `yarn changelog check` validates every fragment and version file (CI runs it). Unknown categories would silently not render, so it rejects them.
+- **Check:** `yarn changelog check` validates every fragment and version file (CI runs it). Unknown categories would silently not render, so it rejects them. On a `Promote to: X.Y.Z` commit, CI also requires a non-empty `versions/X.Y.Z.yaml` and no fragments left.
 - **At release time:** `yarn changelog roll <version>` appends every fragment to `versions/<version>.yaml` (creating it if needed) and deletes the fragments.
 - **YAML categories:** `new`, `bug`, `enhancement`, `breaking`, `deprecation`, `upgrade_note`, `known_issue`
 - **Format:** Each category is a list of strings. Use backticks for code references.

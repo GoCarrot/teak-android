@@ -975,7 +975,7 @@ public class Teak extends BroadcastReceiver implements Unobfuscable {
         Teak.log.trace("Teak.setNumericAttribute", "attributeName", attributeName, "attributeValue", attributeValue);
 
         if (Instance != null) {
-            asyncExecutor.submit(() -> Instance.setNumericAttribute(attributeName, attributeValue));
+            Instance.setNumericAttribute(attributeName, attributeValue);
         }
     }
 
@@ -990,7 +990,7 @@ public class Teak extends BroadcastReceiver implements Unobfuscable {
         Teak.log.trace("Teak.setStringAttribute", "attributeName", attributeName, "attributeValue", attributeValue);
 
         if (Instance != null) {
-            asyncExecutor.submit(() -> Instance.setStringAttribute(attributeName, attributeValue));
+            Instance.setStringAttribute(attributeName, attributeValue);
         }
     }
 
@@ -1702,6 +1702,8 @@ public class Teak extends BroadcastReceiver implements Unobfuscable {
 
     /**
      * Used to listen for Teak log events.
+     *
+     * Callbacks may be invoked concurrently from multiple threads.
      */
     public static abstract class LogListener {
         /**
