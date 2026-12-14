@@ -27,7 +27,11 @@ android {
         unitTests.returnDefaultValues = true
 
         unitTests.all {
+            // A request that failed in one test class keeps retrying after that class ends, so each
+            // class gets its own JVM to keep the resends off the next one's mock server
+            forkEvery = 1
             testLogging {
+                exceptionFormat "full"
                 events "passed", "skipped", "failed", "standardOut", "standardError"
                 outputs.upToDateWhen {false}
                 showStandardStreams = true
@@ -55,6 +59,15 @@ dependencies {
     // GooglePlayServicesMissing tests mock GooglePlayServicesUtil / ConnectionResult, which the
     // SDK pulls in as `implementation` (not exposed to the test compile classpath transitively).
     testImplementation 'com.google.android.gms:play-services-base:17.1.0'
+
+    // DeviceScreenStateTest drives the SDK's WorkManager worker and EventBus events, which the SDK
+    // pulls in as `implementation`. Versions match build.gradle.
+    testImplementation 'androidx.work:work-runtime:2.5.0'
+    testImplementation 'org.greenrobot:eventbus:3.3.1'
+
+    // FutureCallbackTest loads TeakInstance, whose optional Facebook field type the SDK declares
+    // `compileOnly`. Matches the version build.gradle's 9+ range resolves to.
+    testImplementation 'com.facebook.android:facebook-login:9.1.1'
 
     // TODO: Investigate using Robolectric
 //    testImplementation "org.robolectric:robolectric:4.6.1"

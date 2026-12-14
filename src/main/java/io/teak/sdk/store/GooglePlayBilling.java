@@ -9,16 +9,21 @@ import com.android.billingclient.api.PendingPurchasesParams;
 import com.android.billingclient.api.ProductDetails;
 import com.android.billingclient.api.ProductDetailsResponseListener;
 import com.android.billingclient.api.Purchase;
+import com.android.billingclient.api.PurchasesResponseListener;
 import com.android.billingclient.api.PurchasesUpdatedListener;
 import com.android.billingclient.api.QueryProductDetailsParams;
+import com.android.billingclient.api.QueryPurchasesParams;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -26,6 +31,7 @@ import io.teak.sdk.Helpers;
 import io.teak.sdk.Teak;
 import io.teak.sdk.TeakEvent;
 import io.teak.sdk.Unobfuscable;
+import io.teak.sdk.event.LifecycleEvent;
 import io.teak.sdk.event.PurchaseEvent;
 
 // Single Google Play Billing store. Teak compiles against billing 7.1.1 but the host game
@@ -41,8 +47,28 @@ import io.teak.sdk.event.PurchaseEvent;
 // Every other call — client construction, purchases-updated, the product-details query itself,
 // and the price read — is a single native call site valid on all four versions (verified against
 // the 6.2.1 / 7.1.1 / 8.3.0 / 9.1.0 runtime interfaces).
-public class GooglePlayBilling implements Unobfuscable, IStore, PurchasesUpdatedListener, BillingClientStateListener {
+//
+// Everything reached here by name or reflection needs a keep rule in proguard.txt.
+//
+// Purchases that complete while the game isn't running never reach onPurchasesUpdated, so Teak also
+// queries owned purchases, through its own BillingClient, and never consumes or acknowledges them.
+public class GooglePlayBilling implements Unobfuscable, IStore, PurchasesUpdatedListener, BillingClientStateListener, PurchasesResponseListener {
+    // Queried purchases older than this aren't reported, so purchases made before Teak was
+    // integrated (or otherwise never seen) don't turn into new, historic purchase records.
+    // getPurchaseTime() is when the purchase was started, not when its payment cleared, so this
+    // covers the pending window (Play doesn't publish one; developers report about 3 days) plus
+    // the 3-day acknowledgement window that starts when it clears, with margin.
+    static final long QUERIED_PURCHASE_MAX_AGE_MS = TimeUnit.DAYS.toMillis(7);
+
     private final BillingClient billingClient;
+
+    // Purchase tokens already reported this process. queryPurchasesAsync returns a purchase until
+    // the game consumes it, so without this every query would re-report it.
+    private final Set<String> reportedPurchaseTokens = new HashSet<>();
+
+    // Set when an established connection drops; cleared only when setup succeeds, so a failed
+    // reconnect is retried on the next resume. A failed initial setup never sets it.
+    private volatile boolean serviceDisconnected = false;
 
     public GooglePlayBilling(Context context) {
         // Log the version before registering so a failure in build()/startConnection() still
@@ -52,6 +78,17 @@ public class GooglePlayBilling implements Unobfuscable, IStore, PurchasesUpdated
         this.billingClient = enablePendingPurchases(BillingClient.newBuilder(context).setListener(this), pendingPurchasesParamsAvailable()).build();
 
         this.billingClient.startConnection(this);
+
+        TeakEvent.addEventListener(event -> {
+            if (LifecycleEvent.Resumed.equals(event.eventType)) {
+                onResumed();
+            }
+        });
+    }
+
+    // Package-private so tests can inject a BillingClient.
+    GooglePlayBilling(BillingClient billingClient) {
+        this.billingClient = billingClient;
     }
 
     // billing 7+ has the PendingPurchasesParams-typed overload; billing 6.x only has the
@@ -95,56 +132,147 @@ public class GooglePlayBilling implements Unobfuscable, IStore, PurchasesUpdated
 
     @Override
     public void onBillingSetupFinished(@NonNull BillingResult billingResult) {
-    }
-
-    @Override
-    public void onBillingServiceDisconnected() {
-    }
-
-    @Override
-    public void onPurchasesUpdated(@NonNull BillingResult billingResult, @Nullable List<Purchase> purchaseList) {
-        if (purchaseList == null) {
-            return;
-        }
-
         try {
-            for (Purchase purchase : purchaseList) {
-                for (String purchaseSku : purchase.getProducts()) {
-                    final Map<String, Object> payload = new HashMap<>();
-                    payload.put("purchase_token", purchase.getPurchaseToken());
-                    payload.put("purchase_time", purchase.getPurchaseTime());
-                    payload.put("product_id", purchaseSku);
-                    payload.put("order_id", purchase.getOrderId());
-
-                    final QueryProductDetailsParams params = QueryProductDetailsParams
-                                                                 .newBuilder()
-                                                                 .setProductList(Collections.singletonList(QueryProductDetailsParams.Product.newBuilder()
-                                                                         .setProductId(purchaseSku)
-                                                                         .setProductType(BillingClient.ProductType.INAPP)
-                                                                         .build()))
-                                                                 .build();
-
-                    this.billingClient.queryProductDetailsAsync(params, productDetailsListener(purchaseSku, payload));
-                }
+            if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK) {
+                this.serviceDisconnected = false;
+                Teak.log.i("billing.google.setup", "Google Play Billing connected.");
+                queryPurchases();
+            } else {
+                Teak.log.e("billing.google.setup", "Google Play Billing setup failed.", billingResultPayload(billingResult));
             }
         } catch (Exception e) {
             Teak.log.exception(e);
         }
     }
 
+    @Override
+    public void onBillingServiceDisconnected() {
+        this.serviceDisconnected = true;
+        Teak.log.w("billing.google.setup", "Google Play Billing service disconnected.");
+    }
+
+    @Override
+    public void onPurchasesUpdated(@NonNull BillingResult billingResult, @Nullable List<Purchase> purchaseList) {
+        try {
+            final Map<String, Object> resultPayload = billingResultPayload(billingResult);
+            resultPayload.put("purchase_count", purchaseList == null ? 0 : purchaseList.size());
+            final int responseCode = billingResult.getResponseCode();
+            if (responseCode == BillingClient.BillingResponseCode.OK || responseCode == BillingClient.BillingResponseCode.USER_CANCELED) {
+                Teak.log.i("billing.google.purchase", "Purchases updated.", resultPayload);
+            } else {
+                Teak.log.w("billing.google.purchase", "Purchases updated with a non-OK result.", resultPayload);
+            }
+
+            if (purchaseList == null) {
+                return;
+            }
+
+            for (Purchase purchase : purchaseList) {
+                reportPurchase(purchase);
+            }
+        } catch (Exception e) {
+            Teak.log.exception(e);
+        }
+    }
+
+    // Package-private so tests can drive the resume path without the TeakEvent bus.
+    void onResumed() {
+        try {
+            if (this.billingClient.isReady()) {
+                queryPurchases();
+            } else if (this.serviceDisconnected && this.billingClient.getConnectionState() == BillingClient.ConnectionState.DISCONNECTED) {
+                // Nothing else reconnects after onBillingServiceDisconnected. The query runs from
+                // onBillingSetupFinished once connected.
+                Teak.log.i("billing.google.setup", "Reconnecting Google Play Billing.");
+                this.billingClient.startConnection(this);
+            }
+        } catch (Exception e) {
+            Teak.log.exception(e);
+        }
+    }
+
+    private void queryPurchases() {
+        final QueryPurchasesParams params = QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.INAPP).build();
+        this.billingClient.queryPurchasesAsync(params, this);
+    }
+
+    @Override
+    public void onQueryPurchasesResponse(@NonNull BillingResult billingResult, @NonNull List<Purchase> purchaseList) {
+        try {
+            if (billingResult.getResponseCode() != BillingClient.BillingResponseCode.OK) {
+                Teak.log.w("billing.google.query", "Purchase query failed.", billingResultPayload(billingResult));
+                return;
+            }
+
+            final long oldestReported = System.currentTimeMillis() - QUERIED_PURCHASE_MAX_AGE_MS;
+            int reported = 0;
+            int tooOld = 0;
+            for (Purchase purchase : purchaseList) {
+                if (purchase.getPurchaseTime() < oldestReported) {
+                    tooOld++;
+                    continue;
+                }
+                if (reportPurchase(purchase)) {
+                    reported++;
+                }
+            }
+            Teak.log.i("billing.google.query", "Purchase query finished.",
+                Helpers.mm.h("returned", purchaseList.size(), "reported", reported, "too_old", tooOld));
+        } catch (Exception e) {
+            Teak.log.exception(e);
+        }
+    }
+
+    // Reports a completed purchase once per process. Returns whether it was reported now.
+    private boolean reportPurchase(@NonNull Purchase purchase) {
+        // A pending purchase may never complete, so only completed purchases are reported.
+        if (purchase.getPurchaseState() != Purchase.PurchaseState.PURCHASED) {
+            Teak.log.i("billing.google.purchase", "Skipping purchase that is not completed.",
+                Helpers.mm.h("purchase_state", purchase.getPurchaseState(), "product_ids", purchase.getProducts()));
+            return false;
+        }
+
+        synchronized (this.reportedPurchaseTokens) {
+            if (!this.reportedPurchaseTokens.add(purchase.getPurchaseToken())) {
+                return false;
+            }
+        }
+
+        for (String purchaseSku : purchase.getProducts()) {
+            final Map<String, Object> payload = new HashMap<>();
+            payload.put("purchase_token", purchase.getPurchaseToken());
+            payload.put("purchase_time", purchase.getPurchaseTime());
+            payload.put("product_id", purchaseSku);
+            payload.put("order_id", purchase.getOrderId());
+
+            final QueryProductDetailsParams params = QueryProductDetailsParams
+                                                         .newBuilder()
+                                                         .setProductList(Collections.singletonList(QueryProductDetailsParams.Product.newBuilder()
+                                                                 .setProductId(purchaseSku)
+                                                                 .setProductType(BillingClient.ProductType.INAPP)
+                                                                 .build()))
+                                                         .build();
+
+            this.billingClient.queryProductDetailsAsync(params, productDetailsListener(payload));
+        }
+        return true;
+    }
+
     // Billing 6-7 invokes the listener with a List<ProductDetails>; billing 8+ invokes it with a
     // QueryProductDetailsResult. We implement whichever
     // ProductDetailsResponseListener the runtime declares via a dynamic proxy so the same code
     // links against every version, and normalize the second argument in onProductDetails.
-    private ProductDetailsResponseListener productDetailsListener(final String purchaseSku, final Map<String, Object> payload) {
+    private ProductDetailsResponseListener productDetailsListener(final Map<String, Object> payload) {
         final InvocationHandler handler = new InvocationHandler() {
             @Override
             public Object invoke(Object proxy, Method method, Object[] args) {
                 if (method.getDeclaringClass() == Object.class) {
                     return objectMethod(proxy, method, args);
                 }
-                if ("onProductDetailsResponse".equals(method.getName()) && args != null && args.length == 2) {
-                    onProductDetails(purchaseSku, payload, normalizeProductDetails(args[1]));
+                if (isProductDetailsCallback(method) && args != null && args.length == 2) {
+                    onProductDetails(payload, (BillingResult) args[0], normalizeProductDetails(args[1]));
+                } else {
+                    Teak.log.w("billing.google.sku", "Unexpected product-details listener call.", Helpers.mm.h("method", method.getName()));
                 }
                 return defaultReturn(method.getReturnType());
             }
@@ -155,22 +283,44 @@ public class GooglePlayBilling implements Unobfuscable, IStore, PurchasesUpdated
             handler);
     }
 
-    private void onProductDetails(String purchaseSku, Map<String, Object> payload, @Nullable List<ProductDetails> productDetailsList) {
+    // proguard.txt keeps ProductDetailsResponseListener's method name, so the callback can be matched
+    // by name. Anything else reaching the proxy is logged rather than dropped silently.
+    // Package-private so the dispatch is unit-testable.
+    static boolean isProductDetailsCallback(@NonNull Method method) {
+        return "onProductDetailsResponse".equals(method.getName()) && method.getParameterTypes().length == 2;
+    }
+
+    // The event is posted even without a price, so each unpriced path logs why before it goes out.
+    private static void onProductDetails(Map<String, Object> payload, @Nullable BillingResult billingResult, @Nullable List<ProductDetails> productDetailsList) {
         try {
-            if (productDetailsList != null && !productDetailsList.isEmpty()) {
-                final ProductDetails.OneTimePurchaseOfferDetails otpDetails = productDetailsList.get(0).getOneTimePurchaseOfferDetails();
+            final ProductDetails.OneTimePurchaseOfferDetails otpDetails;
+            if (productDetailsList == null || productDetailsList.isEmpty()) {
+                Teak.log.e("billing.google.sku", "SKU Details query failed.", withBillingResult(payload, billingResult));
+            } else if ((otpDetails = productDetailsList.get(0).getOneTimePurchaseOfferDetails()) == null) {
+                Teak.log.e("billing.google.sku", "SKU Details have no one-time purchase price.", withBillingResult(payload, billingResult));
+            } else {
                 payload.put("price_amount_micros", otpDetails.getPriceAmountMicros());
                 payload.put("price_currency_code", otpDetails.getPriceCurrencyCode());
 
                 Teak.log.i("billing.google.sku", "SKU Details retrieved.", payload);
-            } else {
-                Teak.log.e("billing.google.sku", "SKU Details query failed.", payload);
             }
 
             TeakEvent.postEvent(new PurchaseEvent(payload));
         } catch (Exception e) {
             Teak.log.exception(e);
         }
+    }
+
+    private static Map<String, Object> billingResultPayload(@NonNull BillingResult billingResult) {
+        return Helpers.mm.h("response_code", billingResult.getResponseCode(), "debug_message", billingResult.getDebugMessage());
+    }
+
+    private static Map<String, Object> withBillingResult(Map<String, Object> payload, @Nullable BillingResult billingResult) {
+        final Map<String, Object> logPayload = new HashMap<>(payload);
+        if (billingResult != null) {
+            logPayload.putAll(billingResultPayload(billingResult));
+        }
+        return logPayload;
     }
 
     // Billing 6-7: the argument is already the List<ProductDetails>. Billing 8+: it is a

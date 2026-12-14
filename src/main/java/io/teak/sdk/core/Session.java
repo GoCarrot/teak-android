@@ -96,6 +96,7 @@ public class Session {
 
     private State state = State.Allocated;
     private State previousState = null;
+    // Lock order: currentSessionLock, then stateLock
     private final InstrumentableReentrantLock stateLock = new InstrumentableReentrantLock();
     private final ExecutorService executionQueue = Executors.newSingleThreadExecutor();
     // endregion
@@ -163,12 +164,23 @@ public class Session {
         this.launchDataSource = launchDataSource;
         if (session != null) {
             this.userId = session.userId;
+            this.email = session.email;
             this.facebookAccessToken = session.facebookAccessToken;
             this.facebookId = session.facebookId;
         }
         TeakEvent.addEventListener(this.teakEventListener);
 
         setState(State.Created);
+    }
+
+    // In the background, where the app may not be around long enough for a batch timer
+    boolean isExpiring() {
+        this.stateLock.lock();
+        try {
+            return this.state == State.Expiring;
+        } finally {
+            this.stateLock.unlock();
+        }
     }
 
     private boolean hasExpired() {
@@ -252,17 +264,7 @@ public class Session {
                     }
 
                     // Run EventBus on the main thread
-                    new Handler(Looper.getMainLooper()).post(() -> {
-                        userIdReadyEventBusQueueLock.lock();
-                        try {
-                            for (Object event : userIdReadyEventBusQueue) {
-                                EventBus.getDefault().post(event);
-                            }
-                            userIdReadyEventBusQueue.clear();
-                        } finally {
-                            userIdReadyEventBusQueueLock.unlock();
-                        }
-                    });
+                    new Handler(Looper.getMainLooper()).post(Session::postQueuedUserIdReadyEvents);
 
                     // Process deep link and/or rewards and send out events
                     processAttributionAndDispatchEvents();
@@ -308,6 +310,9 @@ public class Session {
 
                 case Expired: {
                     TeakEvent.removeEventListener(this.teakEventListener);
+
+                    // Property writes made after this wait for the next player's profile
+                    UserProfile.deactivate(this.userProfile);
                 } break;
             }
 
@@ -496,6 +501,8 @@ public class Session {
 
                 Request.submit("/games/" + teakConfiguration.appConfiguration.appId + "/users.json", payload, Session.this,
                     (responseCode, responseBody) -> {
+                        // The user events posted below take currentSessionLock, so it's taken first
+                        Session.currentSessionLock.lock();
                         Session.this.stateLock.lock();
                         try {
                             JSONObject response = Helpers.fromResponseBody(responseBody, "users.json");
@@ -538,6 +545,11 @@ public class Session {
                                 }
                             }
 
+                            // A late reply for a session that's been replaced mustn't take the next player's writes
+                            if (Session.this.state != State.Expired) {
+                                UserProfile.activate(Session.this.userProfile);
+                            }
+
                             // Grab additional data
                             Session.this.additionalData = response.optJSONObject("additional_data");
                             if (Session.this.additionalData != null) {
@@ -576,6 +588,7 @@ public class Session {
                             Teak.log.exception(e);
                         } finally {
                             Session.this.stateLock.unlock();
+                            Session.currentSessionLock.unlock();
                         }
                     });
             } finally {
@@ -768,11 +781,12 @@ public class Session {
                     needsIdentifyUser = true;
                 }
 
-                currentSession.stateLock.unlock();
-
+                // Set before releasing stateLock, so a state change can't land between the check and the write
                 currentSession.userId = userId;
                 currentSession.email = email;
                 currentSession.facebookId = facebookId;
+
+                currentSession.stateLock.unlock();
 
                 if (needsIdentifyUser) {
                     currentSession.identifyUser();
@@ -786,6 +800,14 @@ public class Session {
     private static void logout() {
         currentSessionLock.lock();
         try {
+            // No session yet, so the only user state is the pending id from identifyUser
+            if (currentSession == null) {
+                Session.pendingUserId = null;
+                Session.pendingEmail = null;
+                Session.pendingFacebookId = null;
+                return;
+            }
+
             final Session _lockedSession = currentSession;
             _lockedSession.stateLock.lock();
             try {
@@ -827,8 +849,25 @@ public class Session {
         }
     }
 
+    // Taken under currentSessionLock, so don't call out while holding it
     private static final InstrumentableReentrantLock userIdReadyEventBusQueueLock = new InstrumentableReentrantLock();
     private static final ArrayList<Object> userIdReadyEventBusQueue = new ArrayList<>();
+
+    private static void postQueuedUserIdReadyEvents() {
+        final ArrayList<Object> events;
+        userIdReadyEventBusQueueLock.lock();
+        try {
+            events = new ArrayList<>(userIdReadyEventBusQueue);
+            userIdReadyEventBusQueue.clear();
+        } finally {
+            userIdReadyEventBusQueueLock.unlock();
+        }
+
+        // Subscribers may call into a user-id gate
+        for (Object event : events) {
+            EventBus.getDefault().post(event);
+        }
+    }
 
     public static void whenUserIdIsReadyPost(@NonNull Object event) {
         currentSessionLock.lock();
@@ -990,6 +1029,8 @@ public class Session {
                 currentSession = new Session(oldSession, launchDataSource);
                 if (oldSession != null) {
                     oldSession.forceExpire();
+                } else {
+                    adoptPendingUserId();
                 }
             } else {
                 // Reset state on current session, if it is expiring
@@ -1094,15 +1135,24 @@ public class Session {
                     if (oldSession.userId != null) {
                         setUserId(oldSession.userId, oldSession.email, oldSession.facebookId);
                     }
-                } else if (Session.pendingUserId != null) {
-                    setUserId(Session.pendingUserId, Session.pendingEmail, Session.pendingFacebookId);
-                    Session.pendingUserId = null;
-                    Session.pendingEmail = null;
-                    Session.pendingFacebookId = null;
+                } else {
+                    adoptPendingUserId();
                 }
             }
         } finally {
             currentSessionLock.unlock();
+        }
+    }
+
+    // Hand a user id that was set before any session existed to the newly created session.
+    // Every path that creates the first session must call this, or that identify is lost.
+    // Caller must hold currentSessionLock with currentSession set.
+    private static void adoptPendingUserId() {
+        if (Session.pendingUserId != null) {
+            setUserId(Session.pendingUserId, Session.pendingEmail, Session.pendingFacebookId);
+            Session.pendingUserId = null;
+            Session.pendingEmail = null;
+            Session.pendingFacebookId = null;
         }
     }
 
