@@ -340,22 +340,6 @@ Teak.setChannelState(Teak.Channel.Type.Email, Teak.Channel.State.OptOut);
 Teak.setCategoryState(Teak.Channel.Type.MobilePush, "daily_reminders", Teak.Channel.State.OptIn);
 ----
 
-== Purchase Tracking with R8 on 4.3.17
-
-NOTE: Applies only to Teak SDK 4.3.17. Teak SDK 4.3.18 includes these rules, so remove them from your app when you upgrade.
-
-If your app uses Teak SDK 4.3.17 and minifies with R8 (`minifyEnabled true`), Google Play purchases may not be tracked by Teak.
-
-Add these rules to your app's ProGuard/R8 rules file, usually `proguard-rules.pro`:
-
-[source]
-----
--keep interface com.android.billingclient.api.ProductDetailsResponseListener { *; }
--keep class com.android.billingclient.api.QueryProductDetailsResult { *; }
--keep class com.android.billingclient.BuildConfig { *; }
--keepnames class com.android.billingclient.api.PendingPurchasesParams
-----
-
 == Detecting and Resending Failed Scheduling Calls
 
 A scheduling call sends a request to Teak's servers. If your game isn't in the foreground when that request starts, the call can fail and the notification isn't scheduled. This section covers how to detect that failure and schedule again.
